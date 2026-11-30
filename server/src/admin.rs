@@ -87,13 +87,14 @@ pub fn verify(token: &str, jwks: &str, aud: &str, method: &str, target: &str, bo
         .verify(format!("{h}.{c}").as_bytes(), &b64.decode(s).ok()?).ok()?;
     let cl: Value = serde_json::from_slice(&b64.decode(c).ok()?).ok()?;
     let ok = cl["iss"] == "https://api.pushleft.dev"
-        && matches!(cl["role"].as_str(), Some("owner" | "admin"))
+        && matches!(cl["role"].as_str(), Some("owner" | "admin" | "helpdesk"))
         && cl["aud"] == aud
         && cl["exp"].as_i64()? + 30 >= now
         && cl["method"] == method
         && cl["path"] == target
         && cl["body"] == hex::encode(Sha256::digest(body));
-    ok.then(|| Some((cl["sub"].as_str()?.to_string(), cl["jti"].as_str()?.to_string(), cl["exp"].as_i64()?))).flatten()
+    // the actor names the Pushleft member and their role, for the audit log
+    ok.then(|| Some((format!("{} ({})", cl["sub"].as_str()?, cl["role"].as_str()?), cl["jti"].as_str()?.to_string(), cl["exp"].as_i64()?))).flatten()
 }
 
 fn schema() -> Value {

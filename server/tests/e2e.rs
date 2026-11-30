@@ -1160,15 +1160,16 @@ async fn pushleft_admin_users_and_block() {
     let pk = key.public_key().as_ref();
     std::env::set_var("PUSHLEFT_ADMIN_JWKS", json!({"keys": [{"kty": "EC", "crv": "P-256", "kid": "k1", "x": b64.encode(&pk[1..33]), "y": b64.encode(&pk[33..])}]}).to_string());
     std::env::set_var("PUSHLEFT_ADMIN_AUDIENCE", "org/substrate/production");
-    let sign = |method: &str, path: &str, body: &[u8], aud: &str| {
+    let sign_as = |role: &str, method: &str, path: &str, body: &[u8], aud: &str| {
         use sha2::Digest;
         let now = chrono::Utc::now().timestamp();
         let h = b64.encode(json!({"alg": "ES256", "kid": "k1", "typ": "JWT"}).to_string());
-        let c = b64.encode(json!({"iss": "https://api.pushleft.dev", "aud": aud, "sub": "ops@pushleft.dev", "role": "owner",
+        let c = b64.encode(json!({"iss": "https://api.pushleft.dev", "aud": aud, "sub": "ops@pushleft.dev", "role": role,
             "iat": now, "exp": now + 60, "jti": app::token_n(8), "method": method, "path": path, "body": hex::encode(sha2::Sha256::digest(body))}).to_string());
         let s = key.sign(&rng, format!("{h}.{c}").as_bytes()).unwrap();
         format!("{h}.{c}.{}", b64.encode(s.as_ref()))
     };
+    let sign = |method: &str, path: &str, body: &[u8], aud: &str| sign_as("owner", method, path, body, aud);
     let call = |method: &'static str, path: &'static str, body: Value, tok: String| {
         let url = format!("{}{path}", t.base);
         let req = if method == "GET" { t.http.get(url) } else { t.http.post(url).header("content-type", "application/json").body(body.to_string()) };
@@ -1192,6 +1193,9 @@ async fn pushleft_admin_users_and_block() {
     let (st, s) = call("GET", "/_pushleft/admin/schema", json!(null), sign("GET", "/_pushleft/admin/schema", b"", aud)).await;
     assert_eq!(st, 200);
     assert_eq!(s["resources"][0]["name"], "users");
+    // Pushleft's helpdesk works the Users page too; a plain member does not.
+    assert_eq!(call("GET", "/_pushleft/admin/schema", json!(null), sign_as("helpdesk", "GET", "/_pushleft/admin/schema", b"", aud)).await.0, 200);
+    assert_eq!(call("GET", "/_pushleft/admin/schema", json!(null), sign_as("member", "GET", "/_pushleft/admin/schema", b"", aud)).await.0, 401);
 
     let (st, l) = call("GET", "/_pushleft/admin/users?q=dev%40", json!(null), sign("GET", "/_pushleft/admin/users?q=dev%40", b"", aud)).await;
     assert_eq!(st, 200, "{l}");
@@ -1212,6 +1216,8 @@ async fn pushleft_admin_users_and_block() {
     let (st, r) = call("POST", path, body.clone(), tok.clone()).await;
     assert_eq!(st, 200, "{r}");
     assert_eq!(r["item"]["values"]["status"], "blocked");
+    let actor: String = sqlx::query_scalar("SELECT actor FROM audit WHERE action='account.blocked'").fetch_one(&t.app.db).await.unwrap();
+    assert_eq!(actor, "pushleft:ops@pushleft.dev (owner)");
     assert_eq!(call("POST", path, body.clone(), tok).await.0, 401, "a signed write runs once");
     assert_eq!(r["item"]["values"]["machines"], 0);
     // signed out everywhere, and no new sign-in
