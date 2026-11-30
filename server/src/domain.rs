@@ -476,6 +476,8 @@ pub async fn decide(app: &AppInner, owner: &str, mid: &str, action: &str, edit: 
         "reject" => (&["pending_approval", "held", "approved"], "rejected", "The developer declined this message. The agent did not get it.".into()),
         "cancel" => (&["approved", "dispatched", "accepted"], "cancelled", "Cancelled by the developer before the agent received it.".into()),
         "retry" => (&["uncertain", "failed", "interrupted", "expired"], "approved", "The developer sent it again.".into()),
+        // The agent stopped without `reply --final`: the developer closes it after reading its last update.
+        "done" if m.agent_idle => (&["submitted", "working"], "completed", "The developer marked this done.".into()),
         _ => return Err(Fail::new(400, "unknown action")),
     };
     if !from.contains(&m.stage.as_str()) {
@@ -511,7 +513,8 @@ pub async fn decide(app: &AppInner, owner: &str, mid: &str, action: &str, edit: 
     // The conversation's row lock orders this against a follow-up being sent in it.
     let mut tx = app.db.begin().await?;
     sqlx::query("SELECT 1 FROM conversations WHERE id=$1 FOR UPDATE").bind(&m.conversation_id).execute(&mut *tx).await?;
-    let done = sqlx::query("UPDATE messages SET stage=$2, expires_at=$3, delivery_id=CASE WHEN $2='approved' THEN '' ELSE delivery_id END, agent_idle=false,
+    // Mark done keeps agent_idle set: a completed message with it was closed by the developer, not by a final reply.
+    let done = sqlx::query("UPDATE messages SET stage=$2, expires_at=$3, delivery_id=CASE WHEN $2='approved' THEN '' ELSE delivery_id END, agent_idle=($2='completed'),
             text=COALESCE($4, text), envelope=COALESCE($5, envelope), risk=COALESCE($7, risk), updated_at=now() WHERE id=$1 AND stage = ANY($6)")
         .bind(mid).bind(to).bind(expires).bind(et).bind(ee).bind(from)
         // The flags describe the text the agent gets. No second warning: the developer wrote the edit.
@@ -697,7 +700,11 @@ pub async fn status_block(app: &AppInner, m: &Message, since: i64, tester: bool)
         links["ci_url"] = json!(ci);
     }
 
-    let (summary, next, check, terminal) = summarize(m, online, &p, held_reply);
+    let updated = sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM events WHERE message_id=$1 AND actor_kind='agent' AND kind IN ('progress','reply') AND NOT held)")
+        .bind(&m.id).fetch_one(&app.db).await?;
+    // Closed by the developer with Mark done, not by the agent's final reply.
+    let marked_done = m.stage == "completed" && m.agent_idle;
+    let (summary, next, check, terminal) = summarize(m, online, &p, held_reply, updated, marked_done);
     let mut v = json!({
         "message_id": m.id, "conversation_id": m.conversation_id, "project": p.handle,
         "seq": seq, "stage": m.stage, "deployment_stage": if m.deploy_stage.is_empty() { Value::Null } else { json!(m.deploy_stage) },
@@ -712,7 +719,7 @@ pub async fn status_block(app: &AppInner, m: &Message, since: i64, tester: bool)
 
 /// The plain sentence and the next step for the human, from observed state
 /// only. Never claims more than the stage proves.
-pub fn summarize(m: &Message, online: bool, p: &Project, held_reply: bool) -> (String, &'static str, Option<i64>, bool) {
+pub fn summarize(m: &Message, online: bool, p: &Project, held_reply: bool, updated: bool, marked_done: bool) -> (String, &'static str, Option<i64>, bool) {
     if held_reply {
         return ("The agent replied. The developer reviews the reply before you see it.".into(), "check_later", Some(600), false);
     }
@@ -725,6 +732,10 @@ pub fn summarize(m: &Message, online: bool, p: &Project, held_reply: bool) -> (S
         "approved" if p.state == "needs_rebind" => ("Approved. The developer must reconnect the project to its agent first.".into(), "check_later", Some(600), false),
         "approved" => ("Approved and queued for the developer's agent.".into(), "wait", Some(60), false),
         "dispatched" | "accepted" => ("On the developer's computer. Waiting for the agent to be free.".into(), "wait", Some(60), false),
+        "submitted" | "working" if m.agent_idle && matches!(dep, "deployed" | "verified" | "ready_to_retest") =>
+            ("The fix is deployed. The agent sent no final reply. Try it again.".into(), "retest", None, false),
+        "submitted" | "working" if m.agent_idle && updated =>
+            ("The agent stopped after its last update, which is in this conversation. The developer confirms when it is done.".into(), "check_later", Some(900), false),
         "submitted" | "working" if m.agent_idle => ("The developer's agent stopped without a reply.".into(), "check_later", Some(300), false),
         "submitted" | "working" => ("The developer's agent is working on it.".into(), "wait", Some(60), false),
         "awaiting_sender" => ("The developer's agent has a question for you.".into(), "answer_question", None, false),
@@ -744,6 +755,8 @@ pub fn summarize(m: &Message, online: bool, p: &Project, held_reply: bool) -> (S
             "deploy_failed" => ("Fixed in code. The deploy failed, so the fix is not live.".into(), "check_later", Some(900), false),
             "not_deploying" => ("Fixed in code and not deployed yet. Wait before you retest.".into(), "nothing", None, true),
             "unknown" => ("Fixed in code. The deploy state is unknown.".into(), "contact_developer", None, true),
+            _ if marked_done && updated => ("The developer marked this done. The agent's last update is in this conversation.".into(), "nothing", None, true),
+            _ if marked_done => ("The developer marked this done.".into(), "nothing", None, true),
             _ => ("The developer's agent replied.".into(), "nothing", None, true),
         },
         _ => ("In progress.".into(), "check_later", Some(300), false),

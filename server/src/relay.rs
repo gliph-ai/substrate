@@ -333,7 +333,7 @@ async fn handle_frame(app: &AppInner, account: &str, machine: &str, tx: &mpsc::U
             if n == 0 {
                 return Ok(());
             }
-            add_event(app, &m.conversation_id, &m.id, "relay", &p.handle, "stage", &text, json!({"message_id": m.id, "stage": stage_s}), false).await?;
+            add_event(app, &m.conversation_id, &m.id, "relay", &p.handle, "stage", &text, json!({"message_id": m.id, "stage": stage_s, "idle": stage == AckStage::AgentIdle}), false).await?;
             if free {
                 audit(app, account, &p.id, &p.handle, "delivery.ack", &m.id, stage_s).await;
                 domain::pump(app, &p.id).await?;
@@ -464,12 +464,17 @@ pub async fn report(State(app): State<App>, headers: HeaderMap, Json(r): Json<Re
         return Err(Fail::new(409, format!("{} is under review; send the agreed request with: substrate propose {} --text \"…\" --why \"…\"", m.id, m.id)));
     }
     match r.kind.as_str() {
+        // After Mark done the tester heard the work is finished: no more news on it. Deploy reports still go.
+        "progress" | "reply" if m.stage == "completed" && m.agent_idle => {
+            return Err(Fail::new(409, format!("{} is already done; the developer closed it. Tell the developer in this session instead.", m.id)));
+        }
         "progress" | "reply" => {
             add_event(&app, &m.conversation_id, &m.id, "agent", &agent_name, &r.kind, &text, json!({"message_id": m.id, "attachments": atts, "secret_hits": hits}), held).await?;
         }
         "ask" => {
             // Guarded by the token read: a hold that spent it meanwhile wins.
-            let n = sqlx::query("UPDATE messages SET stage='awaiting_sender', question=$2, agent_idle=false, updated_at=now() WHERE id=$1 AND reply_hash=$3")
+            // A finished message stays finished. Its token stays valid for deploy reports.
+            let n = sqlx::query("UPDATE messages SET stage='awaiting_sender', question=$2, agent_idle=false, updated_at=now() WHERE id=$1 AND reply_hash=$3 AND stage <> 'completed'")
                 .bind(&m.id).bind(&text).bind(&m.reply_hash).execute(&app.db).await?.rows_affected();
             if n == 0 {
                 return Err(Fail::new(409, "this message changed meanwhile"));
@@ -478,7 +483,11 @@ pub async fn report(State(app): State<App>, headers: HeaderMap, Json(r): Json<Re
             domain::pump(&app, &p.id).await?;
         }
         "final" => {
-            let n = sqlx::query("UPDATE messages SET stage='completed', agent_idle=false, updated_at=now() WHERE id=$1 AND reply_hash=$2")
+            // Done once: the developer may have closed it with Mark done.
+            if m.stage == "completed" {
+                return Err(Fail::new(409, format!("{} is already done; the developer closed it. Tell the developer in this session instead.", m.id)));
+            }
+            let n = sqlx::query("UPDATE messages SET stage='completed', agent_idle=false, updated_at=now() WHERE id=$1 AND reply_hash=$2 AND stage <> 'completed'")
                 .bind(&m.id).bind(&m.reply_hash).execute(&app.db).await?.rows_affected();
             if n == 0 {
                 return Err(Fail::new(409, "this message changed meanwhile"));

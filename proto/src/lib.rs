@@ -559,6 +559,8 @@ developer asks you to.\n".to_string(),
 If the developer tells you something in this session while you work on this, send the tester\n\
 a one-line summary of what it changes, in the developer's voice: substrate note {id} --text \"…\".\n\
 Leave out private remarks, secrets and anything not about this request.\n\
+When the work is done, end with substrate reply {id} --final, also when the fix is already live.\n\
+A progress update alone leaves the tester waiting.\n\
 [Report with: substrate progress {id} --text \"…\" · substrate ask {id} --text \"…\" · \
 substrate reply {id} --final --text \"…\" · substrate note {id} --text \"…\" · substrate deploy track {id} --commit <sha>]",
         nonce = e.nonce,

@@ -834,6 +834,19 @@ async fn app_api_code_sign_in_and_dashboard() {
     assert_eq!(d2["history"][0]["agent_stopped"], true, "{d2}");
     let page = t.http.get(format!("{}/", t.base)).header("cookie", &w.dev.cookie).send().await.unwrap().text().await.unwrap();
     assert!(page.contains("stopped, no reply") && page.contains("Nothing is with an agent right now."), "web dashboard");
+    // The tester hears that the agent's last update is there, not only that it stopped.
+    let cid0: String = sqlx::query_scalar("SELECT conversation_id FROM messages WHERE id=$1").bind(&mid).fetch_one(&t.app.db).await.unwrap();
+    substrate_server::domain::add_event(&t.app, &cid0, &mid, "agent", "Claude", "progress", "Live on test. Ready to retest.", json!({"message_id": mid}), false).await.unwrap();
+    let g = t.mcp(&w.pat, "get_message", json!({"message_id": mid})).await["structuredContent"].clone();
+    assert!(g["summary"].as_str().unwrap().contains("last update"), "{g}");
+    // The developer closes it; the tester hears it is done.
+    let r: Value = t.http.post(api(&format!("/messages/{mid}/done"))).bearer_auth(&tok).send().await.unwrap().json().await.unwrap();
+    assert_eq!(r["stage"], "completed", "{r}");
+    let g = t.mcp(&w.pat, "get_message", json!({"message_id": mid})).await["structuredContent"].clone();
+    assert_eq!(g["stage"], "completed", "{g}");
+    assert!(g["summary"].as_str().unwrap().contains("marked this done"), "{g}");
+    let again = t.http.post(api(&format!("/messages/{mid}/done"))).bearer_auth(&tok).send().await.unwrap();
+    assert_eq!(again.status(), 400, "only a stopped message can be marked done");
     let cid = d["waiting"][0]["conversation_id"].as_str().unwrap().to_string();
     let c = get(api(&format!("/conversations/{cid}"))).await;
     assert!(c["events"].as_array().unwrap().len() >= 2, "{c}");

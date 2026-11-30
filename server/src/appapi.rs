@@ -172,8 +172,8 @@ pub async fn dashboard(State(app): State<App>, headers: HeaderMap) -> Result<Jso
 /// and the line the tester gets on why. Review sends the request to the agent to go over first.
 pub async fn decide(State(app): State<App>, headers: HeaderMap, Path((mid, action)): Path<(String, String)>, body: axum::body::Bytes) -> Result<Json<Value>, Fail> {
     let aid = bearer(&app, &headers).await?;
-    if !matches!(action.as_str(), "approve" | "reject" | "review") {
-        return Err(Fail::new(404, "approve, reject or review"));
+    if !matches!(action.as_str(), "approve" | "reject" | "review" | "done") {
+        return Err(Fail::new(404, "approve, reject, review or done"));
     }
     let b: Value = if body.is_empty() { Value::Null } else { serde_json::from_slice(&body).map_err(|_| Fail::new(400, "the body is not JSON"))? };
     let m = domain::decide(&app, &aid, &mid, &action, b["text"].as_str(), b["why"].as_str()).await?;
