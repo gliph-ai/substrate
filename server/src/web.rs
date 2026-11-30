@@ -1190,7 +1190,7 @@ pub(crate) fn event_card(_app: &AppInner, a: &Account, p: &Project, msgs: &[Mess
                     div.head { span.who { span.ev-av.mark { (ic("monitor")) } span.ev-text { (text) } span.role.mono { (p.pane_id) } } span.time { (hhmm(&e.created_at)) } }
                     @if owner && stage == "working" { @if let Some(m) = m { @if m.agent_idle {
                         @if !m.excerpt.is_empty() { details { summary { "Terminal excerpt (only you see this)" } div.code style="margin-top:8px" { (m.excerpt) } } }
-                        @if e.data["idle"] == true || e.text.starts_with("The agent stopped") {
+                        @if matches!(m.stage.as_str(), "submitted" | "working") && (e.data["idle"] == true || e.text.starts_with("The agent stopped")) {
                             form.inline method="post" action=(format!("/messages/{}/done", m.id)) data-confirm="Mark it done? The tester hears the work is finished." {
                                 (csrf(a)) button.btn.small type="submit" { (ic("check")) "Mark done" }
                             }

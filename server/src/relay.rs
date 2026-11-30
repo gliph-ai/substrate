@@ -464,10 +464,6 @@ pub async fn report(State(app): State<App>, headers: HeaderMap, Json(r): Json<Re
         return Err(Fail::new(409, format!("{} is under review; send the agreed request with: substrate propose {} --text \"…\" --why \"…\"", m.id, m.id)));
     }
     match r.kind.as_str() {
-        // After Mark done the tester heard the work is finished: no more news on it. Deploy reports still go.
-        "progress" | "reply" if m.stage == "completed" && m.agent_idle => {
-            return Err(Fail::new(409, format!("{} is already done; the developer closed it. Tell the developer in this session instead.", m.id)));
-        }
         "progress" | "reply" => {
             add_event(&app, &m.conversation_id, &m.id, "agent", &agent_name, &r.kind, &text, json!({"message_id": m.id, "attachments": atts, "secret_hits": hits}), held).await?;
         }

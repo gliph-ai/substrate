@@ -162,6 +162,14 @@ pub async fn add_event(
     let mut tx = app.db.begin().await?;
     let seq: i64 = sqlx::query_scalar("UPDATE conversations SET last_seq=last_seq+1, updated_at=now() WHERE id=$1 RETURNING last_seq")
         .bind(conv).fetch_one(&mut *tx).await?;
+    // The update above holds the conversation's row lock, which Mark done takes too: an agent's
+    // news never lands after the developer closed the message.
+    if matches!((actor_kind, kind), ("agent", "progress" | "reply") | ("developer", "note")) {
+        let closed: bool = sqlx::query_scalar("SELECT stage='completed' AND agent_idle FROM messages WHERE id=$1").bind(msg).fetch_one(&mut *tx).await?;
+        if closed {
+            return Err(Fail::new(409, format!("{msg} is already done; the developer closed it. Tell the developer in this session instead.")));
+        }
+    }
     sqlx::query("INSERT INTO events (conversation_id, seq, message_id, actor_kind, actor_name, kind, text, data, held) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)")
         .bind(conv).bind(seq).bind(msg).bind(actor_kind).bind(actor_name).bind(kind).bind(text).bind(&data).bind(held)
         .execute(&mut *tx).await?;
@@ -477,10 +485,13 @@ pub async fn decide(app: &AppInner, owner: &str, mid: &str, action: &str, edit: 
         "cancel" => (&["approved", "dispatched", "accepted"], "cancelled", "Cancelled by the developer before the agent received it.".into()),
         "retry" => (&["uncertain", "failed", "interrupted", "expired"], "approved", "The developer sent it again.".into()),
         // The agent stopped without `reply --final`: the developer closes it after reading its last update.
-        "done" if m.agent_idle => (&["submitted", "working"], "completed", "The developer marked this done.".into()),
+        "done" => (&["submitted", "working"], "completed", "The developer marked this done.".into()),
         _ => return Err(Fail::new(400, "unknown action")),
     };
-    if !from.contains(&m.stage.as_str()) {
+    if !from.contains(&m.stage.as_str()) || (action == "done" && !m.agent_idle) {
+        if action == "done" {
+            return Err(Fail::new(409, "only a message whose agent stopped without a final reply can be marked done"));
+        }
         return Err(Fail::new(409, format!("the message is {} and cannot be {}d now", m.stage.replace('_', " "), action)));
     }
     // An approval without its own text approves what the review agreed, never the original.

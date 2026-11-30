@@ -846,7 +846,9 @@ async fn app_api_code_sign_in_and_dashboard() {
     assert_eq!(g["stage"], "completed", "{g}");
     assert!(g["summary"].as_str().unwrap().contains("marked this done"), "{g}");
     let again = t.http.post(api(&format!("/messages/{mid}/done"))).bearer_auth(&tok).send().await.unwrap();
-    assert_eq!(again.status(), 400, "only a stopped message can be marked done");
+    assert_eq!(again.status(), 409, "only a stopped message can be marked done");
+    let late = substrate_server::domain::add_event(&t.app, &cid0, &mid, "agent", "Claude", "progress", "One more thing", json!({"message_id": mid}), false).await;
+    assert!(late.is_err(), "no agent news after Mark done");
     let cid = d["waiting"][0]["conversation_id"].as_str().unwrap().to_string();
     let c = get(api(&format!("/conversations/{cid}"))).await;
     assert!(c["events"].as_array().unwrap().len() >= 2, "{c}");
