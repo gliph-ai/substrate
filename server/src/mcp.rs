@@ -308,7 +308,7 @@ async fn call(app: &AppInner, account: &str, client: &str, name: &str, a: &Value
             if m.stage != "awaiting_sender" {
                 return Err(Fail::new(409, "the agent is not waiting for an answer on that message"));
             }
-            domain::set_stage(app, &m.id, "answered").await?;
+            domain::answer_question(app, &m.id).await?;
             let answer = domain::create_message(app, NewMessage {
                 project_id: &m.project_id, sender_id: account, sender_label: "", client_name: client,
                 conversation_id: Some(&m.conversation_id), kind: "answer", text: s(a, "text"), idem_key: "", attachment_ids: &[], deploy: None,

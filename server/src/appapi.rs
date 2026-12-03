@@ -140,9 +140,9 @@ fn message_json(app: &AppInner, m: &Message, projects: &[Project], with_prompt: 
 
 /// With the agent, waiting on a tester's answer, or still on its way to production. An agent that
 /// stopped without a final reply is not working on it any more: that message goes to history.
-pub(crate) const ACTIVE: &str = "m.stage IN ('approved','dispatched','accepted','awaiting_sender')
+pub const ACTIVE: &str = "m.stage IN ('approved','dispatched','accepted','awaiting_sender')
     OR (m.stage IN ('submitted','working') AND NOT m.agent_idle)
-    OR m.deploy_stage IN ('committing','running_checks','pushing','fix_committed','ci_running','ci_passed','deploying','deployed')";
+    OR (m.stage <> 'expired' AND m.deploy_stage IN ('committing','running_checks','pushing','fix_committed','ci_running','ci_passed','deploying','deployed'))";
 
 pub(crate) const HISTORY: &str = "m.stage IN ('completed','rejected','cancelled','expired','failed','interrupted','uncertain','answered')
     OR (m.stage IN ('submitted','working') AND m.agent_idle)";

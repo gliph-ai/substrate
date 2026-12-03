@@ -1178,7 +1178,7 @@ pub(crate) fn event_card(_app: &AppInner, a: &Account, p: &Project, msgs: &[Mess
                     } }
                     @if owner && open { @if let Some(m) = m {
                         @if matches!(m.stage.as_str(), "approved" | "dispatched" | "accepted") { form.inline method="post" action=(format!("/messages/{}/cancel", m.id)) { (csrf(a)) button.btn.small.tertiary type="submit" { (ic("x")) "Cancel delivery" } } }
-                        @if matches!(m.stage.as_str(), "uncertain" | "failed" | "interrupted" | "expired") { form.inline method="post" action=(format!("/messages/{}/retry", m.id)) data-confirm="Deliver it again? The agent may get it twice." { (csrf(a)) button.btn.small type="submit" { (ic("rotate")) "Deliver again" } } }
+                        @if matches!(m.stage.as_str(), "uncertain" | "failed" | "interrupted" | "expired") && (m.stage != "expired" || m.question.is_empty()) { form.inline method="post" action=(format!("/messages/{}/retry", m.id)) data-confirm="Deliver it again? The agent may get it twice." { (csrf(a)) button.btn.small type="submit" { (ic("rotate")) "Deliver again" } } }
                     } }
                 }
             }
@@ -1476,7 +1476,7 @@ pub async fn answer(State(app): State<App>, headers: HeaderMap, User(a): User, P
     if m.sender_id != a.id {
         return Err(Fail::new(403, "only the person the question was for can answer it"));
     }
-    domain::set_stage(&app, &m.id, "answered").await?;
+    domain::answer_question(&app, &m.id).await?;
     domain::create_message(&app, domain::NewMessage {
         project_id: &m.project_id, sender_id: &a.id, sender_label: "", client_name: "Substrate web", conversation_id: Some(&cid),
         kind: "answer", text: &f.text, idem_key: "", attachment_ids: &[], deploy: None,

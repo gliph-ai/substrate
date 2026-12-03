@@ -470,7 +470,7 @@ pub async fn report(State(app): State<App>, headers: HeaderMap, Json(r): Json<Re
         "ask" => {
             // Guarded by the token read: a hold that spent it meanwhile wins.
             // A finished message stays finished. Its token stays valid for deploy reports.
-            let n = sqlx::query("UPDATE messages SET stage='awaiting_sender', question=$2, agent_idle=false, updated_at=now() WHERE id=$1 AND reply_hash=$3 AND stage <> 'completed'")
+            let n = sqlx::query("UPDATE messages SET stage='awaiting_sender', question=$2, agent_idle=false, asked_at=now(), updated_at=now() WHERE id=$1 AND reply_hash=$3 AND stage NOT IN ('completed','rejected','cancelled','expired')")
                 .bind(&m.id).bind(&text).bind(&m.reply_hash).execute(&app.db).await?.rows_affected();
             if n == 0 {
                 return Err(Fail::new(409, "this message changed meanwhile"));
@@ -483,7 +483,7 @@ pub async fn report(State(app): State<App>, headers: HeaderMap, Json(r): Json<Re
             if m.stage == "completed" {
                 return Err(Fail::new(409, format!("{} is already done; the developer closed it. Tell the developer in this session instead.", m.id)));
             }
-            let n = sqlx::query("UPDATE messages SET stage='completed', agent_idle=false, updated_at=now() WHERE id=$1 AND reply_hash=$2 AND stage <> 'completed'")
+            let n = sqlx::query("UPDATE messages SET stage='completed', agent_idle=false, updated_at=now() WHERE id=$1 AND reply_hash=$2 AND stage NOT IN ('completed','rejected','cancelled','expired')")
                 .bind(&m.id).bind(&m.reply_hash).execute(&app.db).await?.rows_affected();
             if n == 0 {
                 return Err(Fail::new(409, "this message changed meanwhile"));

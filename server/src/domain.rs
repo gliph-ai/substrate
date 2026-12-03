@@ -231,6 +231,15 @@ pub fn brand(name: &str) -> Option<&'static str> {
     }
 }
 
+/// The tester answers the agent's question, unless the 24-hour expiry won the race.
+pub async fn answer_question(app: &AppInner, mid: &str) -> Result<(), Fail> {
+    let n = sqlx::query("UPDATE messages SET stage='answered', updated_at=now() WHERE id=$1 AND stage='awaiting_sender' AND (asked_at IS NULL OR asked_at >= now() - interval '24 hours')").bind(mid).execute(&app.db).await?.rows_affected();
+    if n == 0 {
+        return Err(Fail::new(409, "the agent is not waiting for an answer on that message"));
+    }
+    Ok(())
+}
+
 pub async fn set_stage(app: &AppInner, mid: &str, stage: &str) -> Result<(), Fail> {
     sqlx::query("UPDATE messages SET stage=$2, updated_at=now() WHERE id=$1").bind(mid).bind(stage).execute(&app.db).await?;
     Ok(())
@@ -488,6 +497,10 @@ pub async fn decide(app: &AppInner, owner: &str, mid: &str, action: &str, edit: 
         "done" => (&["submitted", "working"], "completed", "The developer marked this done.".into()),
         _ => return Err(Fail::new(400, "unknown action")),
     };
+    // A closed question was delivered already: the tester sends a new message instead.
+    if action == "retry" && m.stage == "expired" && !m.question.is_empty() {
+        return Err(Fail::new(409, "the agent's question had no answer for 24 hours; the tester sends a new message to continue"));
+    }
     if !from.contains(&m.stage.as_str()) || (action == "done" && !m.agent_idle) {
         if action == "done" {
             return Err(Fail::new(409, "only a message whose agent stopped without a final reply can be marked done"));
@@ -752,6 +765,7 @@ pub fn summarize(m: &Message, online: bool, p: &Project, held_reply: bool, updat
         "awaiting_sender" => ("The developer's agent has a question for you.".into(), "answer_question", None, false),
         "answered" => ("You answered the agent's question. Your answer is a new message in this conversation.".into(), "nothing", None, true),
         "rejected" => ("The developer declined this message. The agent will not work on it.".into(), "nothing", None, true),
+        "expired" if !m.question.is_empty() => ("Closed: the agent's question had no answer for 24 hours. Send a new message to continue.".into(), "nothing", None, true),
         "expired" => ("It expired before the developer's agent received it.".into(), "contact_developer", None, true),
         "cancelled" => ("It was cancelled before the developer's agent received it.".into(), "nothing", None, true),
         "uncertain" => ("Delivery is unconfirmed. The developer's computer restarted during delivery.".into(), "contact_developer", None, false),
@@ -803,6 +817,13 @@ pub async fn housekeeping(app: &AppInner) -> Result<(), Fail> {
             app.send_machine(&p.machine_id, CloudFrame::Cancel { delivery_id: m.delivery_id.clone() });
             pump(app, &m.project_id).await?;
         }
+    }
+    // A question nobody answered in 24 hours closes, so it leaves Active now.
+    let unanswered = sqlx::query_as::<_, Message>(
+        "UPDATE messages SET stage='expired', updated_at=now() WHERE stage='awaiting_sender' AND asked_at < now() - interval '24 hours' RETURNING *",
+    ).fetch_all(&app.db).await?;
+    for m in unanswered {
+        add_event(app, &m.conversation_id, &m.id, "system", "Substrate", "stage", "Closed: the question had no answer for 24 hours.", json!({"message_id": m.id, "stage": "expired"}), false).await?;
     }
     // Projects are 1-1 with Herdr panes: one with no pane goes now, one whose
     // agent left goes after 10 minutes (a restart in its folder keeps it), queue and all.

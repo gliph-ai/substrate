@@ -610,6 +610,22 @@ async fn question_round_trip_and_concurrent_projects() {
     let g = t.mcp(&w.pat, "get_message", json!({"message_id": mid})).await["structuredContent"].clone();
     assert_eq!(g["next_action"], "answer_question");
     assert_eq!(g["question"]["agent_text"], "Which browser are you on?");
+    // A question unanswered for 24 hours closes; one asked 23 hours ago stays open.
+    sqlx::query("UPDATE messages SET asked_at=now() - interval '23 hours' WHERE id=$1").bind(&mid).execute(&t.app.db).await.unwrap();
+    domain::housekeeping(&t.app).await.unwrap();
+    assert_eq!(t.stage(&mid).await, "awaiting_sender");
+    let q = t.mcp(&w.pat, "send_message", json!({"project_id": w.pid, "text": "second question target"})).await["structuredContent"]["message_id"].as_str().unwrap().to_string();
+    sqlx::query("UPDATE messages SET stage='awaiting_sender', question='Still there?', asked_at=now() - interval '25 hours', deploy_stage='deployed' WHERE id=$1").bind(&q).execute(&t.app.db).await.unwrap();
+    domain::housekeeping(&t.app).await.unwrap();
+    assert_eq!(t.stage(&q).await, "expired");
+    let n: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM messages m WHERE m.id=$1 AND ({})", substrate_server::appapi::ACTIVE)).bind(&q).fetch_one(&t.app.db).await.unwrap();
+    assert_eq!(n, 0, "a closed question leaves Active now, deploy stage or not");
+    let g = t.mcp(&w.pat, "get_message", json!({"message_id": q})).await["structuredContent"].clone();
+    assert!(g["summary"].as_str().unwrap().contains("no answer for 24 hours"), "{g}");
+    // A late answer is refused, and so is delivering the closed question's request again.
+    let late = t.mcp(&w.pat, "reply", json!({"message_id": q, "text": "yes"})).await;
+    assert_eq!(late["isError"], true, "{late}");
+    assert!(domain::decide(&t.app, &w.dev.account, &q, "retry", None, None).await.is_err());
     let ans = t.mcp(&w.pat, "reply", json!({"message_id": mid, "text": "Safari 18"})).await;
     // An older relay has no `substrate hold` for the fit check: the answer still waits.
     assert_eq!(ans["structuredContent"]["stage"], "pending_approval");
