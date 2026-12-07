@@ -68,6 +68,7 @@ Each delivered message ends with these commands and its message id. Run them in 
 | `substrate propose <id> --text "…" --why "…"` | In a review only: sends the request as the developer and the agent agreed it, and a line for the tester on why it changed. It waits for the developer's approval. |
 | `substrate hold <id> --why "…"` | For a follow-up that came without its own approval: it does not fit the conversation's work, so the agent stops and sends it back to the developer as a held message. |
 | `substrate ask <id> --text "…"` | Sends a question to the tester. The answer comes as a new message. |
+| `substrate action <id> <name> --text "…" [--url …]` | On a link that sets actions (0.1.20): asks before a `preview`, a `publish` or a `cleanup`. Prints `Allowed: …` and exits 0, or says why not and exits 2. When the person must approve first, Substrate asks them and their answer comes as a new message. |
 | `substrate reply <id> --final --text "…" [--attach file]` | Sends the final reply: the changes, the tests and the open items. |
 | `substrate deploy track <id> --commit <sha> [--verify-url URL] [--expect-sha]` | Tracks CI (`gh`) and the live URL, and reports each stage. |
 | `substrate deploy status <id> --stage <stage>` | Reports a stage that you saw (`deployed`, `not_deploying`, …). |

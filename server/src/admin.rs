@@ -145,11 +145,11 @@ const ROW: &str = "SELECT a.id, a.email, a.name, a.gliph_nick, a.created_at, a.b
     (SELECT count(*) FROM machines m WHERE m.account_id=a.id AND NOT m.revoked) AS machines,
     (SELECT count(*) FROM projects p WHERE p.owner_id=a.id) AS projects,
     (SELECT count(DISTINCT mb.account_id) FROM members mb JOIN projects p ON p.id=mb.project_id WHERE p.owner_id=a.id AND mb.account_id<>a.id
-       AND NOT EXISTS (SELECT 1 FROM access_links l WHERE l.account_id=mb.account_id)) AS testers,
+       AND NOT EXISTS (SELECT 1 FROM access_links l WHERE l.account_id=mb.account_id) AND NOT EXISTS (SELECT 1 FROM link_visitors v WHERE v.account_id=mb.account_id)) AS testers,
     (SELECT count(*) FROM messages g JOIN projects p ON p.id=g.project_id WHERE p.owner_id=a.id AND g.created_at > now() - interval '30 days') AS messages_30d,
     (SELECT count(*) FROM log_turns t WHERE t.owner_id=a.id AND t.started_at > now() - interval '30 days') AS turns_30d,
     (SELECT coalesce(sum(t.cost), 0) FROM log_turns t WHERE t.owner_id=a.id AND t.started_at > now() - interval '30 days') AS agent_cost_30d
-    FROM accounts a WHERE NOT EXISTS (SELECT 1 FROM access_links l WHERE l.account_id=a.id)";
+    FROM accounts a WHERE NOT EXISTS (SELECT 1 FROM access_links l WHERE l.account_id=a.id) AND NOT EXISTS (SELECT 1 FROM link_visitors v WHERE v.account_id=a.id)";
 
 type Row = (String, String, String, String, DateTime<Utc>, Option<DateTime<Utc>>, String, Option<DateTime<Utc>>, i64, i64, i64, i64, i64, f64);
 
@@ -222,7 +222,7 @@ async fn show(app: &AppInner, id: &str) -> Result<Value, Response> {
 
 async fn overview(app: &AppInner) -> Result<Value, Response> {
     let (users, active, blocked, turns, cost): (i64, i64, i64, i64, f64) = sqlx::query_as(
-        "SELECT (SELECT count(*) FROM accounts a WHERE NOT EXISTS (SELECT 1 FROM access_links l WHERE l.account_id=a.id)),
+        "SELECT (SELECT count(*) FROM accounts a WHERE NOT EXISTS (SELECT 1 FROM access_links l WHERE l.account_id=a.id) AND NOT EXISTS (SELECT 1 FROM link_visitors v WHERE v.account_id=a.id)),
                 (SELECT count(*) FROM accounts a WHERE GREATEST(a.last_seen_at, (SELECT max(m.last_seen) FROM machines m WHERE m.account_id=a.id)) > now() - interval '7 days'),
                 (SELECT count(*) FROM accounts WHERE blocked_at IS NOT NULL),
                 (SELECT count(*) FROM log_turns WHERE started_at > now() - interval '30 days'),

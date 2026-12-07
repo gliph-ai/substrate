@@ -200,6 +200,32 @@ Auth: OAuth 2.1 with PKCE and dynamic client registration
 `/oauth/authorize`, `/oauth/token`). A client without OAuth support uses a
 personal token from the invite page, as `Authorization: Bearer sk_sub_…`.
 
+## Agent links (0.1.20)
+
+An agent link is a session link (`access_links`, `/mcp/{secret}`) with the developer's own lines
+for the agent. It is not a second system: the same link, messages, approval and relay.
+
+- **Instructions and steps.** `instructions`, `pre_steps` and `post_steps` (one step on each line) go
+  into the envelope before the untrusted block, as the developer's words (`proto::LinkBrief`). They
+  are sanitized and checked for frame forgery when the developer saves them.
+- **Actions.** `actions` sets `preview`, `publish` and `cleanup` to `no`, `ask` or `yes`. The agent
+  asks before each one with report kind `action` (`substrate action`). The server answers
+  `allowed`. Rules: `no` is refused. A publish needs a preview that is up. With `ask`, the message
+  goes to `awaiting_sender` with the question, and the person decides with MCP `reply` and
+  `approve: true`; any other answer is a no. An approval is for one action, once, and a new preview
+  cancels it. A `final` reply is refused while a preview is up and the link has a cleanup. Every
+  request and decision is a row in `link_actions`.
+- **Anyone with the link.** A `shared` link gives each person a visitor: a hidden account of their
+  own (`link_visitors`, token kind `visitor`), with the link's projects and permissions. A browser
+  gets the cookie `sub_v` for the link's own path; an MCP client gets `Mcp-Session-Id` at
+  `initialize`. New visitors are rate limited for each link. A shared link cannot skip the
+  developer's approval.
+- **Old relays.** A relay before 0.1.20 has no `substrate action`. The envelope then tells the agent
+  not to preview or publish.
+
+What a preview, a publish and a cleanup are is the project's own matter: the link's instructions
+and steps name the project's commands. Substrate holds the order and the approval.
+
 ## Gliph integration
 
 ### Sign in with Gliph

@@ -75,6 +75,18 @@ enum Cmd {
     Hold { id: String, #[arg(long)] why: String },
     /// (For agents) Ask the tester a question.
     Ask { id: String, #[arg(long)] text: String },
+    /// (For agents, on a link that sets actions) Ask before a preview, a publish or a cleanup. Act only on "Allowed".
+    Action {
+        id: String,
+        /// preview, publish or cleanup
+        name: String,
+        /// What exactly.
+        #[arg(long)]
+        text: String,
+        /// With preview: where the person can look at it.
+        #[arg(long, default_value = "")]
+        url: String,
+    },
     /// (For agents) Reply to a message. Add --final when the work is done.
     Reply {
         id: String,
@@ -441,13 +453,23 @@ async fn run() -> Result<()> {
             report(&api, Report { message_id: id, reply_token: r.reply_token, kind: "ask".into(), text: read_text(&text)?, ..Default::default() }).await?;
             println!("Question sent to the tester. Their answer arrives as a new message.");
         }
+        Cmd::Action { id, name, text, url } => {
+            let r = record(&paths, &id)?;
+            let v = report(&api, Report { message_id: id, reply_token: r.reply_token, kind: "action".into(), text: read_text(&text)?,
+                action: Some(substrate_proto::ActionReport { name, url }), ..Default::default() }).await?;
+            println!("{}", v["answer"].as_str().unwrap_or(""));
+            // Anything but "Allowed" fails, so a script that chains on it stops.
+            if v["allowed"] != true {
+                std::process::exit(2);
+            }
+        }
         Cmd::Reply { id, text, final_, attach } => {
             let r = record(&paths, &id)?;
             let mut ids = vec![];
             for a in attach {
                 ids.push(upload_inside(&api, &r, &a).await?);
             }
-            let v = report(&api, Report { message_id: id.clone(), reply_token: r.reply_token.clone(), why: String::new(), kind: if final_ { "final".into() } else { "reply".into() },
+            let v = report(&api, Report { message_id: id.clone(), reply_token: r.reply_token.clone(), why: String::new(), action: None, kind: if final_ { "final".into() } else { "reply".into() },
                 text: read_text(&text)?, deploy: None, attachments: ids }).await?;
             if final_ {
                 let _ = std::fs::write(paths.dispatch().join(format!("{}.final", substrate_proto::safe_filename(&id))), b"");
@@ -471,7 +493,7 @@ async fn run() -> Result<()> {
                     bail!("stage is one of: {}", DEPLOY_STAGES.join(", "));
                 }
                 let r = record(&paths, &id)?;
-                report(&api, Report { message_id: id, reply_token: r.reply_token, why: String::new(), kind: "deploy".into(), text: String::new(), attachments: vec![],
+                report(&api, Report { message_id: id, reply_token: r.reply_token, why: String::new(), action: None, kind: "deploy".into(), text: String::new(), attachments: vec![],
                     deploy: Some(DeployReport { stage, verify_url: url.unwrap_or_default(), note: note.unwrap_or_default(), ..Default::default() }) }).await?;
                 println!("Deploy stage sent.");
             }

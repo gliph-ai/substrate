@@ -74,7 +74,8 @@ fn all_tools() -> Value {
          "inputSchema": {"type": "object", "properties": {"message_id": {"type": "string"}, "since_seq": {"type": "integer", "minimum": 0}, "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 25}}, "required": ["message_id", "since_seq"]}},
         {"name": "reply", "title": "Answer the agent's question",
          "description": "Send the user's own answer when the developer's agent asked them a question (next_action is answer_question). Use the user's words; do not answer on their behalf.",
-         "inputSchema": {"type": "object", "properties": {"message_id": {"type": "string", "description": "The message the question was about."}, "text": {"type": "string"}}, "required": ["message_id", "text"]}},
+         "inputSchema": {"type": "object", "properties": {"message_id": {"type": "string", "description": "The message the question was about."}, "text": {"type": "string"},
+            "approve": {"type": "boolean", "description": "Only when the question carries `approval` (the agent asks to do something, such as publish): true when the user said yes to exactly that, after they looked at the preview. Leave it out or false when they did not; their text then tells the agent what to change."}}, "required": ["message_id", "text"]}},
         {"name": "get_conversation", "title": "Read a conversation",
          "description": "Every message and event in a conversation, oldest first. Without conversation_id, lists this user's recent conversations.",
          "inputSchema": {"type": "object", "properties": {"conversation_id": {"type": "string"}}}},
@@ -105,10 +106,34 @@ pub async fn post(State(app): State<App>, headers: HeaderMap, body: axum::body::
 /// An access link: the secret in the path is the credential, scoped by its
 /// permissions (`links::Perms`).
 pub async fn post_link(State(app): State<App>, Path(secret): Path<String>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
-    let Some((account, label, perms)) = crate::links::resolve(&app, &secret).await else {
+    let Some(l) = crate::links::resolve_link(&app, &secret).await else {
         return (StatusCode::NOT_FOUND, Json(json!({"error": "this session link is not valid; ask the developer for a new one"}))).into_response();
     };
-    serve(&app, &headers, &body, &account, &format!("session: {label}"), Some(perms)).await
+    let client = format!("session: {}", l.label);
+    if !l.shared {
+        return serve(&app, &headers, &body, &l.account, &client, Some(l.perms)).await;
+    }
+    // Anyone can use a shared link, each as a visitor of their own: a browser brings the
+    // cookie from the chat page, an MCP client the session id it got at initialize.
+    let sent = crate::auth::cookie(&headers, crate::links::VISITOR_COOKIE)
+        .or_else(|| headers.get("mcp-session-id").and_then(|v| v.to_str().ok()).map(str::to_string));
+    let fresh = sent.is_none();
+    let initialize = serde_json::from_slice::<Value>(&body).ok().is_some_and(|r| r.get("method").and_then(|m| m.as_str()) == Some("initialize"));
+    if fresh && !initialize {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "no session; initialize first, then send the Mcp-Session-Id header"}))).into_response();
+    }
+    let token = sent.unwrap_or_else(crate::app::token);
+    let account = match crate::links::visitor(&app, &l, &token).await {
+        Ok(a) => a,
+        Err(Fail(code, msg)) => return (code, Json(json!({"error": msg}))).into_response(),
+    };
+    let mut resp = serve(&app, &headers, &body, &account, &client, Some(l.perms)).await;
+    if fresh {
+        if let Ok(v) = token.parse() {
+            resp.headers_mut().insert("mcp-session-id", v);
+        }
+    }
+    resp
 }
 
 pub(crate) async fn serve(app: &AppInner, headers: &HeaderMap, body: &[u8], account: &str, client: &str, perms: Option<Perms>) -> Response {
@@ -283,7 +308,7 @@ async fn call(app: &AppInner, account: &str, client: &str, name: &str, a: &Value
             let m = domain::create_message(app, NewMessage {
                 project_id: &p.id, sender_id: account, sender_label: "", client_name: client,
                 conversation_id: a.get("conversation_id").and_then(|v| v.as_str()), kind, text: s(a, "text"),
-                idem_key: &idem, attachment_ids: &ids, deploy: a.get("deploy").and_then(|v| v.as_str()).filter(|d| matches!(*d, "none" | "test" | "production")),
+                idem_key: &idem, attachment_ids: &ids, deploy: a.get("deploy").and_then(|v| v.as_str()).filter(|d| matches!(*d, "none" | "test" | "production")), decision: None,
             }).await?;
             domain::status_block(app, &m, 0, true).await
         }
@@ -309,9 +334,14 @@ async fn call(app: &AppInner, account: &str, client: &str, name: &str, a: &Value
                 return Err(Fail::new(409, "the agent is not waiting for an answer on that message"));
             }
             domain::answer_question(app, &m.id).await?;
+            // An approval request is decided here, by the person, explicitly: no `approve: true`, no approval.
+            let approve = a.get("approve").and_then(|v| v.as_bool()).unwrap_or(false);
+            let action: Option<String> = sqlx::query_scalar("UPDATE link_actions SET state=$2, decided_at=now() WHERE message_id=$1 AND state='asked' RETURNING action")
+                .bind(&m.id).bind(if approve { "approved" } else { "declined" }).fetch_optional(&app.db).await?;
             let answer = domain::create_message(app, NewMessage {
                 project_id: &m.project_id, sender_id: account, sender_label: "", client_name: client,
                 conversation_id: Some(&m.conversation_id), kind: "answer", text: s(a, "text"), idem_key: "", attachment_ids: &[], deploy: None,
+                decision: action.as_deref().map(|x| (x, approve)),
             }).await?;
             domain::status_block(app, &answer, 0, true).await
         }

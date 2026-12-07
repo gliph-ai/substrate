@@ -7,6 +7,11 @@
 //! projects, so approval, conversations, the status block and the audit log
 //! all work as for a signed-in tester. `Perms` narrows what the MCP tools
 //! return on top of that.
+//!
+//! An agent link is the same link with the developer's own lines for the agent
+//! (`Agent`: instructions, steps before and after the task, and what the agent may
+//! do: preview, publish, cleanup). A shared link is for anyone who has it: each
+//! person is a visitor with a hidden account of their own (`link_visitors`).
 
 use std::collections::HashMap;
 
@@ -34,19 +39,172 @@ pub struct Perms {
     pub files: bool,
 }
 
-/// The link behind a `/mcp/<secret>` URL: (account, label, perms), and a
-/// last-used stamp. None when the secret is unknown, expired or revoked.
-pub async fn resolve(app: &AppInner, secret: &str) -> Option<(String, String, Perms)> {
-    let row: Option<(String, String, String, bool, bool, bool)> = sqlx::query_as(
-        "SELECT l.id, l.account_id, l.label, l.can_read, l.can_deploys, l.can_files FROM tokens t
+/// The link behind a `/mcp/<secret>` URL.
+pub struct Resolved {
+    pub link_id: String,
+    /// The link's own hidden account. On a shared link each person has their own instead (`visitor`).
+    pub account: String,
+    pub label: String,
+    pub perms: Perms,
+    pub shared: bool,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// The link behind a `/mcp/<secret>` URL, and a last-used stamp. None when the
+/// secret is unknown, expired or revoked.
+pub async fn resolve_link(app: &AppInner, secret: &str) -> Option<Resolved> {
+    let row: Option<(String, String, String, bool, bool, bool, bool, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT l.id, l.account_id, l.label, l.can_read, l.can_deploys, l.can_files, l.shared, l.expires_at FROM tokens t
          JOIN access_links l ON l.id=t.ref JOIN accounts o ON o.id=l.owner_id
          WHERE t.hash=$1 AND t.kind='link' AND t.expires_at > now() AND NOT l.revoked AND l.expires_at > now() AND o.blocked_at IS NULL",
     ).bind(hash(secret)).fetch_optional(&app.db).await.ok().flatten();
-    let (lid, account, label, read, deploys, files) = row?;
+    let (link_id, account, label, read, deploys, files, shared, expires_at) = row?;
     let _ = sqlx::query("UPDATE access_links SET last_used_at=now() WHERE id=$1 AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute')")
-        .bind(&lid).execute(&app.db).await;
-    Some((account, label, Perms { read, deploys, files }))
+        .bind(&link_id).execute(&app.db).await;
+    Some(Resolved { link_id, account, label, perms: Perms { read, deploys, files }, shared, expires_at })
 }
+
+/// (account, label, perms) of the link itself, for what is not personal: the live
+/// stream and the song. A person's own calls on a shared link go through `visitor`.
+pub async fn resolve(app: &AppInner, secret: &str) -> Option<(String, String, Perms)> {
+    resolve_link(app, secret).await.map(|l| (l.account, l.label, l.perms))
+}
+
+/// The cookie a browser keeps on a shared link; an MCP client sends the same value as `Mcp-Session-Id`.
+pub const VISITOR_COOKIE: &str = "sub_v";
+
+/// A visitor token is 64 hex characters, as `app::token()` makes them.
+pub fn visitor_token_ok(t: &str) -> bool {
+    t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The account of one person on a shared link, made on their first call. The token is
+/// theirs alone (cookie or MCP session id), so two people on one link never share an
+/// account. The account gets the link's projects and permissions.
+pub async fn visitor(app: &AppInner, l: &Resolved, token: &str) -> Result<String, Fail> {
+    if !visitor_token_ok(token) {
+        return Err(Fail::new(400, "this session is not valid; open the link again"));
+    }
+    let find = "SELECT t.account_id FROM tokens t JOIN link_visitors v ON v.account_id=t.account_id WHERE t.hash=$1 AND t.kind='visitor' AND t.ref=$2 AND v.link_id=$2 AND t.expires_at > now()";
+    if let Some(acc) = sqlx::query_scalar::<_, String>(find).bind(hash(token)).bind(&l.link_id).fetch_optional(&app.db).await? {
+        return Ok(acc);
+    }
+    // New people cost rows: a burst of 20, then one a minute, per link.
+    if !app.limiter.allow(&format!("visitor:{}", l.link_id), 1.0 / 60.0, 20.0) {
+        return Err(Fail::new(429, "This link has many new visitors right now. Try again in a few minutes."));
+    }
+    let acc = id("a");
+    let mut tx = app.db.begin().await?;
+    sqlx::query("INSERT INTO accounts (id, email, name) VALUES ($1,$2,$3)")
+        .bind(&acc).bind(format!("{acc}@links.substrate.invalid")).bind(format!("{} · {}", l.label, &acc[acc.len().saturating_sub(4)..])).execute(&mut *tx).await?;
+    // Two first calls with one token: the second waits here, inserts nothing and takes the first's account.
+    let made = sqlx::query("INSERT INTO tokens (hash, kind, account_id, ref, expires_at) VALUES ($1,'visitor',$2,$3,$4) ON CONFLICT (hash) DO NOTHING")
+        .bind(hash(token)).bind(&acc).bind(&l.link_id).bind(l.expires_at).execute(&mut *tx).await?.rows_affected();
+    if made == 0 {
+        tx.rollback().await?;
+        return sqlx::query_scalar::<_, String>(find).bind(hash(token)).bind(&l.link_id).fetch_optional(&app.db).await?
+            .ok_or_else(|| Fail::new(400, "this session is not valid; open the link again"));
+    }
+    sqlx::query("INSERT INTO link_visitors (account_id, link_id) VALUES ($1,$2)").bind(&acc).bind(&l.link_id).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO members (project_id, account_id, role, trusted_auto, invite_id, can_deploy_test, can_deploy_prod)
+                 SELECT project_id, $1, 'tester', trusted_auto, invite_id, can_deploy_test, can_deploy_prod FROM members WHERE account_id=$2 AND role='tester'")
+        .bind(&acc).bind(&l.account).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(acc)
+}
+
+/// Every account that acts for a link: its own and its visitors'.
+async fn accounts_of(db: impl sqlx::PgExecutor<'_>, lid: &str) -> Result<Vec<String>, Fail> {
+    Ok(sqlx::query_scalar("SELECT account_id FROM access_links WHERE id=$1 UNION SELECT account_id FROM link_visitors WHERE link_id=$1").bind(lid).fetch_all(db).await?)
+}
+
+/// What the developer set on an agent link: their own lines for the agent, and what it may do.
+#[derive(Clone, Debug, Default)]
+pub struct Agent {
+    pub link_id: String,
+    pub label: String,
+    pub instructions: String,
+    pub pre_steps: Vec<String>,
+    pub post_steps: Vec<String>,
+    /// (action, level): `substrate_proto::ACTIONS` and `ACTION_LEVELS`. Empty: no actions on this link.
+    pub actions: Vec<(String, String)>,
+}
+
+impl Agent {
+    pub fn level(&self, action: &str) -> &str {
+        self.actions.iter().find(|(n, _)| n == action).map(|(_, l)| l.as_str()).unwrap_or("no")
+    }
+}
+
+fn steps(raw: &str) -> Vec<String> {
+    raw.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()
+}
+
+fn actions_of(v: &Value) -> Vec<(String, String)> {
+    substrate_proto::ACTIONS.iter().filter_map(|(name, _)| {
+        let level = v.get(name).and_then(|l| l.as_str()).filter(|l| substrate_proto::ACTION_LEVELS.contains(l))?;
+        Some((name.to_string(), level.to_string()))
+    }).collect()
+}
+
+/// The agent lines of the link an account acts for (the link's own account or one of its
+/// visitors). None for everyone else, and for a link that sets none.
+pub async fn agent_for(app: &AppInner, account: &str) -> Result<Option<Agent>, Fail> {
+    let row: Option<(String, String, String, String, String, Value)> = sqlx::query_as(
+        "SELECT l.id, l.label, l.instructions, l.pre_steps, l.post_steps, l.actions FROM access_links l
+         WHERE (l.account_id=$1 OR l.id=(SELECT link_id FROM link_visitors WHERE account_id=$1)) AND NOT l.revoked",
+    ).bind(account).fetch_optional(&app.db).await?;
+    Ok(row.map(|(link_id, label, instructions, pre, post, actions)| Agent { link_id, label, instructions, pre_steps: steps(&pre), post_steps: steps(&post), actions: actions_of(&actions) })
+        .filter(|a| !a.instructions.is_empty() || !a.pre_steps.is_empty() || !a.post_steps.is_empty() || !a.actions.is_empty()))
+}
+
+/// The agent part of the session forms, cleaned for the agent's prompt.
+#[derive(Clone, Debug, Default)]
+pub struct AgentInput {
+    pub shared: bool,
+    pub instructions: String,
+    pub pre_steps: String,
+    pub post_steps: String,
+    pub actions: Vec<(String, String)>,
+}
+
+impl AgentInput {
+    /// From form fields `shared`, `instructions`, `pre_steps`, `post_steps` and `act_<name>`.
+    pub fn from_form(f: &HashMap<String, String>) -> Result<AgentInput, Fail> {
+        let text = |k: &str, max: usize, what: &str| -> Result<String, Fail> {
+            let t = substrate_proto::sanitize(f.get(k).map(String::as_str).unwrap_or(""), max);
+            if substrate_proto::forges_envelope(&t) {
+                return Err(Fail::new(400, format!("The {what} contain text that imitates Substrate's own framing. Rephrase it.")));
+            }
+            Ok(t)
+        };
+        // One step per line; a number or a dash the developer typed in front goes.
+        let lines = |k: &str, what: &str| -> Result<String, Fail> {
+            let t = text(k, 4000, what)?;
+            let l: Vec<String> = t.lines().map(|l| l.trim().trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ')' || c == '-' || c == '*').trim().chars().take(300).collect::<String>())
+                .filter(|l| !l.is_empty()).collect();
+            if l.len() > 12 {
+                return Err(Fail::new(400, format!("At most 12 {what}.")));
+            }
+            Ok(l.join("\n"))
+        };
+        let actions: Vec<(String, String)> = substrate_proto::ACTIONS.iter().filter_map(|(name, _)| {
+            let level = f.get(&format!("act_{name}")).map(String::as_str).filter(|l| substrate_proto::ACTION_LEVELS.contains(l))?;
+            Some((name.to_string(), level.to_string()))
+        }).collect();
+        // All "no" is the same as no actions at all: the agent's prompt then says nothing about them.
+        let actions = if actions.iter().all(|(_, l)| l == "no") { vec![] } else { actions };
+        Ok(AgentInput { shared: f.contains_key("shared"), instructions: text("instructions", 4000, "instructions")?, pre_steps: lines("pre_steps", "steps before the task")?,
+            post_steps: lines("post_steps", "steps after the task")?, actions })
+    }
+
+    fn actions_json(&self) -> Value {
+        Value::Object(self.actions.iter().map(|(n, l)| (n.clone(), Value::String(l.clone()))).collect())
+    }
+}
+
+/// Anyone can use a shared link, so the developer's approval is the only check on who asks.
+const SHARED_NEEDS_APPROVAL: &str = "A link that anyone can use cannot skip your approval.";
 
 /// Drop what a link may not see from a status block.
 pub fn restrict(v: &mut Value, p: Perms) {
@@ -84,10 +242,13 @@ pub fn restrict(v: &mut Value, p: Perms) {
 /// Make a link: its hidden account, tester membership in each project, and
 /// the secret. Returns (link id, secret). Every project must be the owner's.
 #[allow(clippy::too_many_arguments)]
-pub async fn create(app: &AppInner, owner: &str, label: &str, projects: &[String], perms: Perms, auto: bool, deploy: (bool, bool), days: i64) -> Result<(String, String), Fail> {
+pub async fn create(app: &AppInner, owner: &str, label: &str, projects: &[String], perms: Perms, auto: bool, deploy: (bool, bool), days: i64, agent: &AgentInput) -> Result<(String, String), Fail> {
     let label = substrate_proto::sanitize(label.trim(), 64);
     if label.is_empty() {
         return Err(Fail::new(400, "Give the link a name."));
+    }
+    if agent.shared && auto {
+        return Err(Fail::new(400, SHARED_NEEDS_APPROVAL));
     }
     if projects.is_empty() {
         return Err(Fail::new(400, "Pick at least one project."));
@@ -104,8 +265,10 @@ pub async fn create(app: &AppInner, owner: &str, label: &str, projects: &[String
     let exp = now() + Duration::days(days.clamp(1, 365));
     sqlx::query("INSERT INTO accounts (id, email, name) VALUES ($1,$2,$3)")
         .bind(&acc).bind(format!("{lid}@links.substrate.invalid")).bind(&label).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO access_links (id, owner_id, account_id, label, can_read, can_deploys, can_files, auto, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+    sqlx::query("INSERT INTO access_links (id, owner_id, account_id, label, can_read, can_deploys, can_files, auto, expires_at, shared, instructions, pre_steps, post_steps, actions)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)")
         .bind(&lid).bind(owner).bind(&acc).bind(&label).bind(perms.read).bind(perms.deploys).bind(perms.files).bind(auto).bind(exp)
+        .bind(agent.shared).bind(&agent.instructions).bind(&agent.pre_steps).bind(&agent.post_steps).bind(agent.actions_json())
         .execute(&mut *tx).await?;
     for pid in projects {
         sqlx::query("INSERT INTO members (project_id, account_id, role, trusted_auto, invite_id, can_deploy_test, can_deploy_prod) VALUES ($1,$2,'tester',$3,$4,$5,$6)")
@@ -124,15 +287,36 @@ pub async fn create(app: &AppInner, owner: &str, label: &str, projects: &[String
 pub async fn revoke(app: &AppInner, owner: &str, lid: &str) -> Result<(), Fail> {
     let acc: Option<String> = sqlx::query_scalar("UPDATE access_links SET revoked=true WHERE id=$1 AND owner_id=$2 RETURNING account_id")
         .bind(lid).bind(owner).fetch_optional(&app.db).await?;
-    let Some(acc) = acc else { return Err(Fail::new(404, "no such link")) };
-    sqlx::query("DELETE FROM tokens WHERE kind='link' AND ref=$1").bind(lid).execute(&app.db).await?;
-    sqlx::query("DELETE FROM members WHERE account_id=$1").bind(&acc).execute(&app.db).await?;
+    if acc.is_none() {
+        return Err(Fail::new(404, "no such link"));
+    }
+    // The link's secret and every visitor's token stop working, and their memberships go.
+    sqlx::query("DELETE FROM tokens WHERE kind IN ('link','visitor') AND ref=$1").bind(lid).execute(&app.db).await?;
+    sqlx::query("DELETE FROM members WHERE account_id = ANY($1)").bind(accounts_of(&app.db, lid).await?).execute(&app.db).await?;
     audit(app, owner, "", "", "link.revoked", lid, "").await;
+    Ok(())
+}
+
+/// Change the agent lines of a live link. Whether anyone can use it is fixed when it is made.
+pub async fn set_agent(app: &AppInner, owner: &str, lid: &str, agent: &AgentInput) -> Result<(), Fail> {
+    let n = sqlx::query("UPDATE access_links SET instructions=$3, pre_steps=$4, post_steps=$5, actions=$6 WHERE id=$1 AND owner_id=$2 AND NOT revoked AND expires_at > now()")
+        .bind(lid).bind(owner).bind(&agent.instructions).bind(&agent.pre_steps).bind(&agent.post_steps).bind(agent.actions_json()).execute(&app.db).await?.rows_affected();
+    if n == 0 {
+        return Err(Fail::new(404, "no such session"));
+    }
+    audit(app, owner, "", "", "link.agent", lid, &agent.actions.iter().map(|(n, l)| format!("{n}={l}")).collect::<Vec<_>>().join(",")).await;
+    app.changed(owner);
     Ok(())
 }
 
 #[derive(sqlx::FromRow)]
 struct LinkRow {
+    shared: bool,
+    instructions: String,
+    pre_steps: String,
+    post_steps: String,
+    actions: Value,
+    visitors: i64,
     account_id: String,
     waiting: i64,
     deploy_test: bool,
@@ -151,7 +335,9 @@ struct LinkRow {
 pub async fn page(State(app): State<App>, User(a): User, axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>) -> Result<Response, Fail> {
     let links = sqlx::query_as::<_, LinkRow>(
         "SELECT l.id, l.account_id, l.label, l.can_read, l.can_deploys, l.can_files, l.auto, l.expires_at, l.last_used_at,
-                (SELECT count(*) FROM messages mm WHERE mm.sender_id=l.account_id AND mm.stage IN ('pending_approval','held','reviewing')) AS waiting,
+                l.shared, l.instructions, l.pre_steps, l.post_steps, l.actions, (SELECT count(*) FROM link_visitors v WHERE v.link_id=l.id) AS visitors,
+                (SELECT count(*) FROM messages mm WHERE (mm.sender_id=l.account_id OR mm.sender_id IN (SELECT v.account_id FROM link_visitors v WHERE v.link_id=l.id))
+                    AND mm.stage IN ('pending_approval','held','reviewing')) AS waiting,
                 COALESCE(bool_or(m.can_deploy_test), false) AS deploy_test, COALESCE(bool_or(m.can_deploy_prod), false) AS deploy_prod,
                 COALESCE(array_agg(p.name ORDER BY p.name) FILTER (WHERE p.id IS NOT NULL), '{}') AS projects
          FROM access_links l LEFT JOIN members m ON m.account_id=l.account_id LEFT JOIN projects p ON p.id=m.project_id
@@ -174,14 +360,7 @@ pub async fn page(State(app): State<App>, User(a): User, axum::extract::Query(q)
                                 span.stack style="gap:4px;align-items:flex-start" {
                                     span.row { strong style="font-weight:500" { (l.label) } @if l.waiting > 0 { span.tag.warn { (l.waiting) " waiting for you" } } }
                                     span.muted style="font-size:13px" { (l.projects.join(", ")) }
-                                    span.row style="gap:6px;flex-wrap:wrap" {
-                                        @if l.can_read { span.tag { "replies" } }
-                                        @if l.can_deploys { span.tag { "deploys" } }
-                                        @if l.can_files { span.tag { "files" } }
-                                        @if l.deploy_test { span.tag.blue { "deploys to test" } }
-                                        @if l.deploy_prod { span.tag.warn { "deploys to production" } }
-                                        @if l.auto { span.tag.warn { "no approval" } }
-                                    }
+                                    (tags(l))
                                 }
                             }
                             span.r.row {
@@ -197,6 +376,78 @@ pub async fn page(State(app): State<App>, User(a): User, axum::extract::Query(q)
             }
         }
     }).into_string()).into_response())
+}
+
+/// What a link may do, as chips: its permissions, who can use it and its agent actions.
+fn tags(l: &LinkRow) -> maud::Markup {
+    html! {
+        span.row style="gap:6px;flex-wrap:wrap" {
+            @if l.shared { span.tag.blue { "anyone with the link" } }
+            @if l.can_read { span.tag { "replies" } }
+            @if l.can_deploys { span.tag { "deploys" } }
+            @if l.can_files { span.tag { "files" } }
+            @if l.deploy_test { span.tag.blue { "deploys to test" } }
+            @if l.deploy_prod { span.tag.warn { "deploys to production" } }
+            @if l.auto { span.tag.warn { "no approval" } }
+            @if !l.instructions.is_empty() || !l.pre_steps.is_empty() || !l.post_steps.is_empty() { span.tag { "agent instructions" } }
+            @for (name, level) in actions_of(&l.actions) {
+                @if level == "yes" { span.tag { (name) } } @else if level == "ask" { span.tag.warn { (name) " after approval" } }
+            }
+        }
+    }
+}
+
+/// The agent part of a session form: the developer's lines for the agent and its actions.
+/// `shared` is None on the edit form: who can use a link is fixed when it is made.
+fn agent_fields(shared: Option<bool>, a: &AgentInput) -> maud::Markup {
+    let level = |name: &str| a.actions.iter().find(|(n, _)| n == name).map(|(_, l)| l.as_str()).unwrap_or("no").to_string();
+    html! {
+        @if let Some(on) = shared {
+            div.field {
+                label { "Who can use it" }
+                label.row style="font-weight:400" { input type="checkbox" name="shared" checked[on]; "Anyone with the link. Each person gets a chat of their own, and you approve each request." }
+            }
+        }
+        div.field {
+            label for="li" { "Instructions for the agent" }
+            textarea id="li" name="instructions" rows="5" maxlength="4000" placeholder="What every request on this link is about, and the rules for it." { (a.instructions) }
+            span.faint style="font-size:13px" { "The agent gets these as your words, before each request from this link." }
+        }
+        div.field {
+            label for="lp" { "Before the task" }
+            textarea id="lp" name="pre_steps" rows="3" maxlength="4000" placeholder="One step on each line" { (a.pre_steps) }
+        }
+        div.field {
+            label for="lq" { "After the task" }
+            textarea id="lq" name="post_steps" rows="3" maxlength="4000" placeholder="One step on each line" { (a.post_steps) }
+        }
+        div.field {
+            label { "What the agent may do" }
+            @for (name, what) in substrate_proto::ACTIONS {
+                @let now = level(name);
+                label.row style="font-weight:400;flex-wrap:wrap" {
+                    select name=(format!("act_{name}")) style="width:auto" {
+                        option value="no" selected[now == "no"] { "No" }
+                        option value="ask" selected[now == "ask"] { "After the person approves" }
+                        option value="yes" selected[now == "yes"] { "Yes" }
+                    }
+                    span { strong style="font-weight:500" { (name) } ": " (what) }
+                }
+            }
+            span.faint style="font-size:13px" { "The agent asks Substrate before each of these. A publish that needs approval waits until the person has seen a preview and said yes." }
+        }
+    }
+}
+
+/// "Preview, then publish": a preview first, the person's approval before publishing, and a cleanup after.
+fn preview_preset() -> AgentInput {
+    AgentInput {
+        shared: true,
+        instructions: String::new(),
+        pre_steps: "Read the project's own guide for this kind of work.\nList what the project already has and offer those as the starting points. Do not make a new template.".into(),
+        post_steps: "Remove the temporary preview and the working files. Keep what is published.\nTell the person what is live and where.".into(),
+        actions: vec![("preview".into(), "yes".into()), ("publish".into(), "ask".into()), ("cleanup".into(), "yes".into())],
+    }
 }
 
 /// The permission checkboxes, in the order read, deploys, files, auto, deploy to test, deploy to production.
@@ -229,6 +480,8 @@ fn perm_fields(on: [bool; 6], mixed: [bool; 6]) -> maud::Markup {
 
 pub async fn new_page(State(app): State<App>, User(a): User, axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>) -> Result<Response, Fail> {
     let projects = sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE owner_id=$1 ORDER BY name").bind(&a.id).fetch_all(&app.db).await?;
+    let preset = q.get("preset").map(String::as_str) == Some("preview");
+    let agent = if preset { preview_preset() } else { AgentInput::default() };
     Ok(Html(layout("New session", Some(&a), None, html! {
         div.stack style="padding:12px 0 48px" {
             @if let Some(msg) = q.get("flash") { (crate::web::notice("ok", html! { (msg) })) }
@@ -247,6 +500,13 @@ pub async fn new_page(State(app): State<App>, User(a): User, axum::extract::Quer
                         }
                     }
                     (perm_fields([true, true, true, false, false, false], [false; 6]))
+                    details.edit open[preset] {
+                        summary { (ic("zap")) span { "Agent: instructions, steps and what it may do" } span.chev { (ic("chevron-down")) } }
+                        div.stack style="margin-top:12px" {
+                            @if !preset { a href="/sessions/new?preset=preview" style="font-size:14px" { "Start from: preview first, publish after approval, then clean up" } }
+                            (agent_fields(Some(agent.shared), &agent))
+                        }
+                    }
                     div.field { label for="ld" { "Expires" } select id="ld" name="days" { option value="7" { "in 7 days" } option value="30" selected { "in 30 days" } option value="90" { "in 90 days" } option value="365" { "in a year" } } }
                     div.row { button.btn.primary type="submit" { (ic("link")) "Create link" } a.btn.tertiary href="/sessions" { "Cancel" } }
                 }
@@ -260,7 +520,9 @@ pub async fn new_page(State(app): State<App>, User(a): User, axum::extract::Quer
 pub async fn detail(State(app): State<App>, User(a): User, Path(lid): Path<String>, axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>) -> Result<Response, Fail> {
     let l = sqlx::query_as::<_, LinkRow>(
         "SELECT l.id, l.account_id, l.label, l.can_read, l.can_deploys, l.can_files, l.auto, l.expires_at, l.last_used_at,
-                (SELECT count(*) FROM messages mm WHERE mm.sender_id=l.account_id AND mm.stage IN ('pending_approval','held','reviewing')) AS waiting,
+                l.shared, l.instructions, l.pre_steps, l.post_steps, l.actions, (SELECT count(*) FROM link_visitors v WHERE v.link_id=l.id) AS visitors,
+                (SELECT count(*) FROM messages mm WHERE (mm.sender_id=l.account_id OR mm.sender_id IN (SELECT v.account_id FROM link_visitors v WHERE v.link_id=l.id))
+                    AND mm.stage IN ('pending_approval','held','reviewing')) AS waiting,
                 COALESCE(bool_or(m.can_deploy_test), false) AS deploy_test, COALESCE(bool_or(m.can_deploy_prod), false) AS deploy_prod,
                 COALESCE(array_agg(p.name ORDER BY p.name) FILTER (WHERE p.id IS NOT NULL), '{}') AS projects
          FROM access_links l LEFT JOIN members m ON m.account_id=l.account_id LEFT JOIN projects p ON p.id=m.project_id
@@ -271,10 +533,12 @@ pub async fn detail(State(app): State<App>, User(a): User, Path(lid): Path<Strin
     let all: (bool, bool, bool) = sqlx::query_as("SELECT COALESCE(bool_and(trusted_auto), false), COALESCE(bool_and(can_deploy_test), false), COALESCE(bool_and(can_deploy_prod), false) FROM members WHERE account_id=$1")
         .bind(&acct).fetch_one(&app.db).await?;
     let projects = sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE owner_id=$1").bind(&a.id).fetch_all(&app.db).await?;
-    let waiting = sqlx::query_as::<_, crate::domain::Message>("SELECT * FROM messages WHERE sender_id=$1 AND stage IN ('pending_approval','held','reviewing') ORDER BY order_n")
-        .bind(&acct).fetch_all(&app.db).await?;
-    let convs: Vec<(String, String, String)> = sqlx::query_as("SELECT id, project_id, title FROM conversations WHERE sender_id=$1 ORDER BY updated_at DESC LIMIT 20")
-        .bind(&acct).fetch_all(&app.db).await?;
+    // On a shared link every visitor's messages are the link's.
+    let accts = accounts_of(&app.db, &lid).await?;
+    let waiting = sqlx::query_as::<_, crate::domain::Message>("SELECT * FROM messages WHERE sender_id = ANY($1) AND stage IN ('pending_approval','held','reviewing') ORDER BY order_n")
+        .bind(&accts).fetch_all(&app.db).await?;
+    let convs: Vec<(String, String, String)> = sqlx::query_as("SELECT id, project_id, title FROM conversations WHERE sender_id = ANY($1) ORDER BY updated_at DESC LIMIT 20")
+        .bind(&accts).fetch_all(&app.db).await?;
     let mut history = vec![];
     for (cid, pid, title) in &convs {
         let Some(p) = projects.iter().find(|p| &p.id == pid) else { continue };
@@ -290,8 +554,8 @@ pub async fn detail(State(app): State<App>, User(a): User, Path(lid): Path<Strin
                 count(*) FILTER (WHERE stage IN ('approved','dispatched','accepted','submitted','working','awaiting_sender')),
                 count(*) FILTER (WHERE stage = 'completed'),
                 count(*) FILTER (WHERE deploy_stage IN ('deployed','verified','ready_to_retest'))
-         FROM messages WHERE sender_id=$1",
-    ).bind(&acct).fetch_one(&app.db).await?;
+         FROM messages WHERE sender_id = ANY($1)",
+    ).bind(&accts).fetch_one(&app.db).await?;
     Ok(Html(layout("Sessions", Some(&a), Some("/live".into()), html! {
         div.stack style="padding:12px 0 48px" {
             @if let Some(msg) = q.get("flash") { (crate::web::notice("ok", html! { (msg) })) }
@@ -306,15 +570,21 @@ pub async fn detail(State(app): State<App>, User(a): User, Path(lid): Path<Strin
             }
             div.card.stack style="gap:10px" {
                 div.row style="flex-wrap:wrap" { @for name in &l.projects { @if let Some(p) = projects.iter().find(|p| &p.name == name) { span.row style="gap:6px" { (picon(&p.id, &p.name, &p.icon_etag, 20)) (p.name) } } } }
-                div.row style="gap:6px;flex-wrap:wrap" {
-                    @if l.can_read { span.tag { "replies" } }
-                    @if l.can_deploys { span.tag { "deploys" } }
-                    @if l.can_files { span.tag { "files" } }
-                    @if l.deploy_test { span.tag.blue { "deploys to test" } }
-                    @if l.deploy_prod { span.tag.warn { "deploys to production" } }
-                    @if l.auto { span.tag.warn { "no approval" } }
+                (tags(&l))
+                span.faint style="font-size:13px" { @match l.last_used_at { Some(t) => { "Used " (crate::web::ago_text(&t)) }, None => { "Not used yet" } } ", expires " (l.expires_at.format("%b %d"))
+                    @if l.shared { ", " (l.visitors) @if l.visitors == 1 { " person so far" } @else { " people so far" } } }
+            }
+            @if live {
+                @let agent = AgentInput { shared: l.shared, instructions: l.instructions.clone(), pre_steps: l.pre_steps.clone(), post_steps: l.post_steps.clone(), actions: actions_of(&l.actions) };
+                details.edit.card id="agent" open[q.contains_key("agent")] {
+                    summary { (ic("zap")) span { "Agent: instructions, steps and what it may do" } span.chev { (ic("chevron-down")) } }
+                    form.stack method="post" action=(format!("/sessions/{}/agent", l.id)) style="margin-top:12px" {
+                        (csrf(&a))
+                        @if let Some(msg) = q.get("agent_error") { (crate::web::notice("warn", html! { (msg) })) }
+                        (agent_fields(None, &agent))
+                        div.row { button.btn.primary type="submit" { (ic("check")) "Save" } }
+                    }
                 }
-                span.faint style="font-size:13px" { @match l.last_used_at { Some(t) => { "Used " (crate::web::ago_text(&t)) }, None => { "Not used yet" } } ", expires " (l.expires_at.format("%b %d")) }
             }
             @if live {
                 // A disclosure: app.js holds live refreshes while it is open, so unsaved ticks survive.
@@ -367,13 +637,14 @@ pub async fn detail(State(app): State<App>, User(a): User, Path(lid): Path<Strin
 }
 
 /// Shown once, right after the link is made; the secret never goes in a URL.
-fn created(app: &AppInner, a: &crate::auth::Account, label: &str, secret: &str) -> Response {
+fn created(app: &AppInner, a: &crate::auth::Account, label: &str, secret: &str, shared: bool) -> Response {
     let u = format!("{}/mcp/{secret}", app.cfg.public_url);
     Html(layout("Session created", Some(a), None, html! {
         div.stack style="padding:12px 0 48px" {
             div.crumbs { a href="/sessions" style="text-decoration:none" { "Sessions" } span.sep { "/" } span.muted { (label) } }
             div.card.glow {
-                h3 { "Send this link to " (label) }
+                h3 { @if shared { "Give this link to everyone who may use " (label) } @else { "Send this link to " (label) } }
+                @if shared { p.muted style="margin:0" { "Anyone who has it can ask the agent. Each person gets a chat of their own, and each request waits for your approval." } }
                 div.secret { (u) }
                 div.row { button.btn.primary type="button" data-copy=(u) { (ic("copy")) "Copy link" } span.faint style="font-size:13px" { "You see it only once." } }
                 div.stack style="gap:8px;font-size:14px" {
@@ -393,8 +664,12 @@ pub async fn create_post(State(app): State<App>, headers: HeaderMap, User(a): Us
     let on = |k: &str| f.contains_key(k);
     let days = f.get("days").and_then(|d| d.parse().ok()).unwrap_or(30);
     let label = f.get("label").cloned().unwrap_or_default();
-    match create(&app, &a.id, &label, &projects, Perms { read: on("read"), deploys: on("deploys"), files: on("files") }, on("auto"), (on("deploy_test"), on("deploy_prod")), days).await {
-        Ok((_, secret)) => Ok(created(&app, &a, label.trim(), &secret)),
+    let made = match AgentInput::from_form(&f) {
+        Ok(agent) => create(&app, &a.id, &label, &projects, Perms { read: on("read"), deploys: on("deploys"), files: on("files") }, on("auto"), (on("deploy_test"), on("deploy_prod")), days, &agent).await.map(|(_, secret)| (secret, agent.shared)),
+        Err(e) => Err(e),
+    };
+    match made {
+        Ok((secret, shared)) => Ok(created(&app, &a, label.trim(), &secret, shared)),
         Err(Fail(_, msg)) => Ok(Redirect::to(&format!("/sessions/new?flash={}", urlencoding::encode(&msg))).into_response()),
     }
 }
@@ -405,8 +680,13 @@ pub async fn create_post(State(app): State<App>, headers: HeaderMap, User(a): Us
 /// where they differ. Shared by the web form and the app API. Ok(false): nothing changed.
 pub async fn update(app: &AppInner, owner: &str, lid: &str, changed: &[(&str, bool)], projects: Option<&[String]>) -> Result<bool, Fail> {
     let mut tx = app.db.begin().await?;
-    let acc: Option<String> = sqlx::query_scalar("SELECT account_id FROM access_links WHERE id=$1 AND owner_id=$2 AND NOT revoked AND expires_at > now() FOR UPDATE").bind(lid).bind(owner).fetch_optional(&mut *tx).await?;
-    let Some(acc) = acc else { return Err(Fail::new(404, "no such session")) };
+    let acc: Option<(String, bool)> = sqlx::query_as("SELECT account_id, shared FROM access_links WHERE id=$1 AND owner_id=$2 AND NOT revoked AND expires_at > now() FOR UPDATE").bind(lid).bind(owner).fetch_optional(&mut *tx).await?;
+    let Some((acc, shared)) = acc else { return Err(Fail::new(404, "no such session")) };
+    if shared && changed.iter().any(|(k, on)| *k == "auto" && *on) {
+        return Err(Fail::new(400, SHARED_NEEDS_APPROVAL));
+    }
+    // A shared link's visitors hold the same projects and permissions as the link.
+    let accts = accounts_of(&mut *tx, lid).await?;
     let current: Vec<String> = sqlx::query_scalar("SELECT project_id FROM members WHERE account_id=$1").bind(&acc).fetch_all(&mut *tx).await?;
     let (added, removed): (Vec<&String>, Vec<&String>) = match projects {
         Some([]) => return Err(Fail::new(400, "Keep at least one project, or revoke the session.")),
@@ -424,18 +704,18 @@ pub async fn update(app: &AppInner, owner: &str, lid: &str, changed: &[(&str, bo
         if ok.is_none() {
             return Err(Fail::new(404, "no such project"));
         }
-        sqlx::query("INSERT INTO members (project_id, account_id, role, trusted_auto, invite_id, can_deploy_test, can_deploy_prod) VALUES ($1,$2,'tester',$3,$4,$5,$6) ON CONFLICT DO NOTHING")
-            .bind(pid).bind(&acc).bind(pick("auto", agreed.0)).bind(format!("link:{lid}")).bind(pick("deploy_test", agreed.1)).bind(pick("deploy_prod", agreed.2)).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO members (project_id, account_id, role, trusted_auto, invite_id, can_deploy_test, can_deploy_prod) SELECT $1, a, 'tester', $3, $4, $5, $6 FROM unnest($2::text[]) a ON CONFLICT DO NOTHING")
+            .bind(pid).bind(&accts).bind(pick("auto", agreed.0)).bind(format!("link:{lid}")).bind(pick("deploy_test", agreed.1)).bind(pick("deploy_prod", agreed.2)).execute(&mut *tx).await?;
     }
     for pid in &removed {
-        sqlx::query("DELETE FROM members WHERE project_id=$1 AND account_id=$2 AND role='tester'").bind(pid).bind(&acc).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM members WHERE project_id=$1 AND account_id = ANY($2) AND role='tester'").bind(pid).bind(&accts).execute(&mut *tx).await?;
     }
     for (k, on) in changed {
         // Column names come from PERM_KEYS, never from the caller.
         let (link_col, member_col) = match *k { "read" => (Some("can_read"), None), "deploys" => (Some("can_deploys"), None), "files" => (Some("can_files"), None),
             "auto" => (Some("auto"), Some("trusted_auto")), "deploy_test" => (None, Some("can_deploy_test")), "deploy_prod" => (None, Some("can_deploy_prod")), _ => continue };
         if let Some(c) = link_col { sqlx::query(&format!("UPDATE access_links SET {c}=$2 WHERE id=$1")).bind(lid).bind(on).execute(&mut *tx).await?; }
-        if let Some(c) = member_col { sqlx::query(&format!("UPDATE members SET {c}=$2 WHERE account_id=$1 AND role='tester'")).bind(&acc).bind(on).execute(&mut *tx).await?; }
+        if let Some(c) = member_col { sqlx::query(&format!("UPDATE members SET {c}=$2 WHERE account_id = ANY($1) AND role='tester'")).bind(&accts).bind(on).execute(&mut *tx).await?; }
     }
     // "No approval" on the link mirrors its projects, as after Trust on a project page.
     sqlx::query("UPDATE access_links SET auto=COALESCE((SELECT bool_or(trusted_auto) FROM members WHERE account_id=$1), false) WHERE account_id=$1").bind(&acc).execute(&mut *tx).await?;
@@ -467,6 +747,20 @@ pub async fn permissions_post(State(app): State<App>, headers: HeaderMap, User(a
         Ok(true) => {}
     }
     Ok(Redirect::to(&format!("/sessions/{lid}?flash=Saved.")).into_response())
+}
+
+/// POST /sessions/{lid}/agent: change the agent lines of a live link.
+pub async fn agent_post(State(app): State<App>, headers: HeaderMap, User(a): User, Path(lid): Path<String>, Form(f): Form<HashMap<String, String>>) -> Result<Response, Fail> {
+    check_csrf(&app, &headers, &a, f.get("csrf").map(String::as_str).unwrap_or(""))?;
+    let saved = match AgentInput::from_form(&f) {
+        Ok(agent) => set_agent(&app, &a.id, &lid, &agent).await,
+        Err(e) => Err(e),
+    };
+    match saved {
+        Ok(()) => Ok(Redirect::to(&format!("/sessions/{lid}?flash=Saved.")).into_response()),
+        Err(Fail(c, msg)) if c == axum::http::StatusCode::BAD_REQUEST => Ok(Redirect::to(&format!("/sessions/{lid}?agent=1&agent_error={}#agent", urlencoding::encode(&msg))).into_response()),
+        Err(e) => Err(e),
+    }
 }
 
 pub async fn revoke_post(State(app): State<App>, headers: HeaderMap, User(a): User, Path(lid): Path<String>, Form(f): Form<HashMap<String, String>>) -> Result<Response, Fail> {

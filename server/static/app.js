@@ -409,11 +409,32 @@ document.addEventListener("submit", (e) => {
     log.scrollTop = log.scrollHeight;
   }
 
+  // The agent asks to do something (publish): the person decides with a button, or
+  // types what to change, which is a "no" for now.
+  function approval(a, mid) {
+    const old = $("chat-approval"); if (old) old.remove();
+    if (!a) return;
+    const box = el("div", "note"); box.id = "chat-approval";
+    if (a.preview_url) { const l = el("a", null, "Open the preview"); l.href = a.preview_url; l.target = "_blank"; l.rel = "noopener"; box.append(l, " "); }
+    const decide = (label, cls, approve) => {
+      const b = el("button", "btn " + cls, label); b.type = "button";
+      b.onclick = async () => {
+        box.querySelectorAll("button").forEach((x) => { x.disabled = true; });
+        try { block(await call("reply", { message_id: mid, text: approve ? "Yes, " + a.action + " it." : "No, do not " + a.action + " it.", approve })); watch(); }
+        catch (err) { notice(err.message, "bad"); approval(a, mid); }
+      };
+      return b;
+    };
+    box.append(decide("Yes, " + a.action, "primary", true), " ", decide("No", "", false));
+    $("chat-log").append(box); $("chat-log").scrollTop = $("chat-log").scrollHeight;
+  }
+
   function block(b) {
     if (!b) return;
     S.mid = b.message_id; S.cid = b.conversation_id; S.next = b.next_action || "";
     add(b.new_events); S.seq = Math.max(S.seq, b.seq || 0);
     const asked = b.next_action === "answer_question";
+    approval(asked && b.question && b.question.approval, b.message_id);
     status(asked ? "Waiting for your answer." : (S.stageText || named(b.summary)), !b.terminal && !asked, b.stage === "working");
     deployTrack(b.deployment_stage, S.deployText);
     head(b.summary);

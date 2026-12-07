@@ -259,6 +259,8 @@ pub struct NewMessage<'a> {
     pub attachment_ids: &'a [String],
     /// The deploy asked for: "production", "test" or "none" (substrate_proto::EnvelopeInput::deploy).
     pub deploy: Option<&'a str>,
+    /// On an answer to an approval request: (action, approved).
+    pub decision: Option<(&'a str, bool)>,
 }
 
 pub const MESSAGE_TTL_DAYS: i64 = 7;
@@ -326,9 +328,15 @@ pub async fn create_message(app: &AppInner, m: NewMessage<'_>) -> Result<Message
             return Err(Fail::new(403, if t == "production" { "The developer has not allowed you to deploy to production." } else { "The developer has not allowed you to deploy to test." }));
         }
     }
+    let v: Option<String> = sqlx::query_scalar("SELECT version FROM machines WHERE id=$1").bind(&p.machine_id).fetch_optional(&app.db).await?;
+    // The developer's lines for the link this sender came through, if it is an agent link.
+    let agent = crate::links::agent_for(app, m.sender_id).await?;
+    let brief = agent.as_ref().map(|a| proto::LinkBrief { label: &a.label, instructions: &a.instructions, pre_steps: &a.pre_steps, post_steps: &a.post_steps,
+        actions: &a.actions, can_ask: v.as_deref().is_some_and(|v| version(v) >= ACTION_RELAY) });
     let envelope = proto::envelope(&proto::EnvelopeInput {
         message_id: &mid, project_handle: &p.handle, project_path: &p.cwd, sender: &label,
         client: m.client_name, text: &text, attachments: &names, nonce: &crate::app::token_n(12), deploy: m.deploy,
+        link: brief.as_ref(), decision: m.decision,
     });
 
     let flags = safety::risk_flags(&text);
@@ -337,7 +345,6 @@ pub async fn create_message(app: &AppInner, m: NewMessage<'_>) -> Result<Message
     // A follow-up in a conversation the developer approved goes straight on, while
     // nothing in it still waits, and only to a relay that has `substrate hold` for
     // the fit check. The row lock orders this against decisions in it.
-    let v: Option<String> = sqlx::query_scalar("SELECT version FROM machines WHERE id=$1").bind(&p.machine_id).fetch_optional(&app.db).await?;
     let can_hold = v.is_some_and(|v| version(&v) >= FOLLOWUP_RELAY);
     let mut tx = app.db.begin().await?;
     let approved: bool = sqlx::query_scalar("SELECT approved FROM conversations WHERE id=$1 FOR UPDATE")
@@ -408,10 +415,12 @@ pub async fn create_message(app: &AppInner, m: NewMessage<'_>) -> Result<Message
 
 /// The relay that understands a review delivery (a second delivery of the same message).
 const REVIEW_RELAY: (u32, u32, u32) = (0, 1, 15);
+/// The relay that has `substrate action`, for the actions of an agent link.
+pub const ACTION_RELAY: (u32, u32, u32) = (0, 1, 20);
 /// The relay that has `substrate hold`, for the follow-up fit check.
 const FOLLOWUP_RELAY: (u32, u32, u32) = (0, 1, 16);
 
-fn version(v: &str) -> (u32, u32, u32) {
+pub fn version(v: &str) -> (u32, u32, u32) {
     let mut it = v.trim_start_matches('v').split(['.', '-']).map(|x| x.parse().unwrap_or(0));
     (it.next().unwrap_or(0), it.next().unwrap_or(0), it.next().unwrap_or(0))
 }
@@ -737,6 +746,12 @@ pub async fn status_block(app: &AppInner, m: &Message, since: i64, tester: bool)
     });
     if m.stage == "awaiting_sender" && !m.question.is_empty() && !held_reply {
         v["question"] = json!({"agent_text": safety::defang_links(&m.question, &own_host, &p.retest_hosts)});
+        // The agent asks to do something on an agent link: `reply` with approve decides it.
+        let asked: Option<(String, String)> = sqlx::query_as("SELECT action, url FROM link_actions WHERE message_id=$1 AND state='asked' ORDER BY created_at DESC LIMIT 1")
+            .bind(&m.id).fetch_optional(&app.db).await?;
+        if let Some((action, url)) = asked {
+            v["question"]["approval"] = json!({"action": action, "preview_url": if safety::host_allowed(&url, &own_host, &p.retest_hosts) { json!(url) } else { Value::Null }});
+        }
     }
     Ok(v)
 }

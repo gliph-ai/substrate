@@ -478,10 +478,19 @@ pub async fn report(State(app): State<App>, headers: HeaderMap, Json(r): Json<Re
             add_event(&app, &m.conversation_id, &m.id, "agent", &agent_name, "question", &text, json!({"message_id": m.id, "secret_hits": hits}), held).await?;
             domain::pump(&app, &p.id).await?;
         }
+        "action" => return action(&app, &account, &m, &p, &agent_name, r.action.unwrap_or_default(), &text).await,
         "final" => {
             // Done once: the developer may have closed it with Mark done.
             if m.stage == "completed" {
                 return Err(Fail::new(409, format!("{} is already done; the developer closed it. Tell the developer in this session instead.", m.id)));
+            }
+            // On an agent link with a cleanup, no preview stays up after the task.
+            if let Some(a) = crate::links::agent_for(&app, &m.sender_id).await? {
+                let open: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM link_actions WHERE conversation_id=$1 AND action='preview' AND state='allowed')")
+                    .bind(&m.conversation_id).fetch_one(&app.db).await?;
+                if open && a.level("cleanup") != "no" {
+                    return Err(Fail::new(409, format!("A preview is still up. Remove it and the working files first: substrate action {} cleanup --text \"…\". Then send the final reply again.", m.id)));
+                }
             }
             let n = sqlx::query("UPDATE messages SET stage='completed', agent_idle=false, updated_at=now() WHERE id=$1 AND reply_hash=$2 AND stage NOT IN ('completed','rejected','cancelled','expired')")
                 .bind(&m.id).bind(&m.reply_hash).execute(&app.db).await?.rows_affected();
@@ -574,12 +583,83 @@ pub async fn report(State(app): State<App>, headers: HeaderMap, Json(r): Json<Re
             let line = deploy_line(&clean);
             add_event(&app, &m.conversation_id, &m.id, "deploy", "CI and deploy", "deploy", &line, json!({"message_id": m.id, "deploy": clean}), false).await?;
         }
-        _ => return Err(Fail::new(400, "kind must be progress, ask, reply, final, note, propose or deploy")),
+        _ => return Err(Fail::new(400, "kind must be progress, ask, reply, final, note, propose, deploy or action")),
     }
     if held {
         audit(&app, &account, &p.id, &agent_name, "reply.held", &m.id, &hits.join(",")).await;
     }
     Ok(Json(json!({"ok": true, "held": held, "secret_hits": hits})))
+}
+
+/// `substrate action <id> <name>`: the agent asks before it makes a preview, publishes or
+/// cleans up on an agent link. The answer is `allowed`; when the person must approve
+/// first, they are asked and the agent stops until their answer comes as a new message.
+async fn action(app: &App, account: &str, m: &domain::Message, p: &domain::Project, agent_name: &str, a: proto::ActionReport, text: &str) -> Result<Json<Value>, Fail> {
+    let name = a.name.as_str();
+    if !proto::ACTIONS.iter().any(|(n, _)| *n == name) {
+        return Err(Fail::new(400, format!("action must be one of: {}", proto::ACTIONS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", "))));
+    }
+    if text.is_empty() {
+        return Err(Fail::new(400, "say what exactly, with --text"));
+    }
+    let agent = crate::links::agent_for(app, &m.sender_id).await?.filter(|a| !a.actions.is_empty())
+        .ok_or_else(|| Fail::new(409, "this request did not come through a link that sets actions"))?;
+    let url = proto::sanitize(a.url.trim(), 500);
+    if name == "preview" && !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(Fail::new(400, "a preview needs --url: the address where the person can look at it"));
+    }
+    let record = |state: &'static str| {
+        sqlx::query("INSERT INTO link_actions (id, conversation_id, message_id, link_id, action, state, text, url) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
+            .bind(crate::app::id("la")).bind(&m.conversation_id).bind(&m.id).bind(&agent.link_id).bind(name).bind(state).bind(text).bind(&url)
+    };
+    let answer = |allowed: bool, say: String| Ok(Json(json!({"ok": true, "allowed": allowed, "answer": say})));
+    let level = agent.level(name);
+    let preview_up: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM link_actions WHERE conversation_id=$1 AND action='preview' AND state='allowed')")
+        .bind(&m.conversation_id).fetch_one(&app.db).await?;
+    // Preview first: nothing goes live that the person could not look at.
+    let refuse = if level == "no" {
+        Some(format!("Not allowed: this link does not allow {name}. Do not do it."))
+    } else if name == "publish" && agent.level("preview") != "no" && !preview_up {
+        Some(format!("Not allowed: make a preview first (substrate action {} preview --url …), so the person can look before it goes live.", m.id))
+    } else {
+        None
+    };
+    if let Some(say) = refuse {
+        record("refused").execute(&app.db).await?;
+        audit(app, account, &p.id, agent_name, "link.action.refused", &m.id, name).await;
+        return answer(false, say);
+    }
+    if level == "ask" {
+        // An approval is for one thing, once.
+        let spent = sqlx::query("UPDATE link_actions SET state='used' WHERE id=(SELECT id FROM link_actions WHERE conversation_id=$1 AND action=$2 AND state='approved' ORDER BY created_at DESC LIMIT 1)")
+            .bind(&m.conversation_id).bind(name).execute(&app.db).await?.rows_affected();
+        if spent == 0 {
+            let question = if url.is_empty() { format!("May the agent {name}? {text}") } else { format!("May the agent {name}? {text}\n{url}") };
+            let n = sqlx::query("UPDATE messages SET stage='awaiting_sender', question=$2, agent_idle=false, asked_at=now(), updated_at=now() WHERE id=$1 AND reply_hash=$3 AND stage NOT IN ('completed','rejected','cancelled','expired')")
+                .bind(&m.id).bind(&question).bind(&m.reply_hash).execute(&app.db).await?.rows_affected();
+            if n == 0 {
+                return Err(Fail::new(409, "this message changed meanwhile"));
+            }
+            record("asked").execute(&app.db).await?;
+            add_event(app, &m.conversation_id, &m.id, "agent", agent_name, "question", &question, json!({"message_id": m.id, "action": name}), false).await?;
+            domain::pump(app, &p.id).await?;
+            return answer(false, format!("Not yet: the person must approve {name} first, and Substrate asked them. Stop now. Their answer comes as a new message."));
+        }
+    }
+    match name {
+        // A new preview is a new thing to look at: what was approved or asked before it no longer counts.
+        "preview" => {
+            sqlx::query("UPDATE link_actions SET state='stale' WHERE conversation_id=$1 AND state IN ('approved','asked')").bind(&m.conversation_id).execute(&app.db).await?;
+            add_event(app, &m.conversation_id, &m.id, "agent", agent_name, "progress", &format!("Preview: {text}\n{url}"), json!({"message_id": m.id, "action": name}), false).await?;
+        }
+        "cleanup" => {
+            sqlx::query("UPDATE link_actions SET state='cleaned' WHERE conversation_id=$1 AND action='preview' AND state='allowed'").bind(&m.conversation_id).execute(&app.db).await?;
+        }
+        _ => {}
+    }
+    record("allowed").execute(&app.db).await?;
+    audit(app, account, &p.id, agent_name, &format!("link.action.{name}"), &m.id, &url).await;
+    answer(true, format!("Allowed: {name}."))
 }
 
 pub fn deploy_line(d: &Value) -> String {

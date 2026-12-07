@@ -90,8 +90,17 @@ pub async fn link_page(State(app): State<App>, headers: HeaderMap, Path(secret):
     if !html_wanted {
         return crate::mcp::get().await;
     }
-    match crate::links::resolve(&app, &secret).await {
-        Some((_, label, _)) => Html(shell(&format!("Session: {label}"), &format!("/mcp/{secret}"), "", false).into_string()).into_response(),
+    match crate::links::resolve_link(&app, &secret).await {
+        Some(l) => {
+            let page = Html(shell(&format!("Session: {}", l.label), &format!("/mcp/{secret}"), "", false).into_string());
+            // A shared link: this browser is one visitor. The cookie goes only to this link's own path.
+            if l.shared && crate::auth::cookie(&headers, crate::links::VISITOR_COOKIE).is_none_or(|t| !crate::links::visitor_token_ok(&t)) {
+                let secure = if app.cfg.secure_cookies() { "; Secure" } else { "" };
+                let cookie = format!("{}={}; Path=/mcp/{secret}; HttpOnly; SameSite=Lax; Max-Age={}{secure}", crate::links::VISITOR_COOKIE, crate::app::token(), 90 * 86400);
+                return ([(header::SET_COOKIE, cookie)], page).into_response();
+            }
+            page.into_response()
+        }
         None => (StatusCode::NOT_FOUND, crate::web::error_page("Link not valid", "Ask the developer for a new one.")).into_response(),
     }
 }
