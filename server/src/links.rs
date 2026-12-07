@@ -614,6 +614,18 @@ async fn detail_view(app: &App, a: crate::auth::Account, lid: String, q: HashMap
                         (csrf(&a))
                         @if let Some(msg) = q.get("agent_error") { (crate::web::notice("warn", html! { (msg) })) }
                         (agent_fields(None, &agent))
+                        // A preview must be on one of these: they are the project's, so they are changed there.
+                        div.field {
+                            label { "Where a preview may be" }
+                            @for p in projects.iter().filter(|p| member_of.contains(&p.id)) {
+                                span.row style="flex-wrap:wrap;font-size:14px" {
+                                    (picon(&p.id, &p.name, &p.icon_etag, 18)) strong style="font-weight:500" { (p.name) } ": "
+                                    span.mono { (host) @for h in p.retest_hosts.split(',').filter(|h| !h.is_empty()) { ", " (h) } }
+                                    a href=(format!("/projects/{}#settings", p.id)) { "Change" }
+                                }
+                            }
+                            span.faint style="font-size:13px" { "The project's hosts include their subdomains; Substrate's own host does not. The agent's preview is refused on any other address." }
+                        }
                         div.row { button.btn.primary type="submit" { (ic("check")) "Save" } }
                     }
                 }

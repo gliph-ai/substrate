@@ -825,13 +825,13 @@ pub async fn project_page(State(app): State<App>, User(a): User, Path(pid): Path
                             }
                         }
                     }
-                    section.side.card {
+                    section.side.card id="settings" {
                         h3 { "Settings" }
                         form method="post" action=(format!("/projects/{pid}/settings")) class="stack" {
                             (csrf(&a))
                             div.field { label for="name" { "Name" } input id="name" type="text" name="name" value=(p.name) maxlength="64"; }
                             div.field { label for="desc" { "Description for testers" } textarea id="desc" name="description" maxlength="500" { (p.description) } }
-                            div.field { label for="hosts" { "Hosts for retest links, comma-separated" } input id="hosts" type="text" name="retest_hosts" value=(p.retest_hosts) placeholder="verna.app, staging.verna.app"; }
+                            div.field { label for="hosts" { "Hosts for retest and preview links, comma-separated" } input id="hosts" type="text" name="retest_hosts" value=(p.retest_hosts) placeholder="verna.app, staging.verna.app"; }
                             label.row style="color:var(--text-2);font-size:14px" { input type="checkbox" name="ci_public" value="1" checked[p.ci_public]; "Show CI links to testers" }
                             button.btn type="submit" { (ic("check")) "Save" }
                         }
