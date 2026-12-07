@@ -1394,6 +1394,8 @@ async fn agent_link_previews_asks_before_publishing_and_cleans_up() {
     // Preview first; then nothing finishes while the preview is up.
     assert_eq!(act(mid.clone(), tok.clone(), "publish", "").await["allowed"], false);
     assert_eq!(t.relay_api(&w.machine, "POST", "/relay/report", json!({"message_id": mid, "reply_token": tok, "kind": "action", "text": "x", "action": {"name": "preview"}})).await.0, 400, "a preview needs its address");
+    // An agent that stopped and was told to carry on may still act.
+    sqlx::query("UPDATE messages SET stage='working', agent_idle=true WHERE id=$1").bind(&mid).execute(&t.app.db).await.unwrap();
     assert_eq!(act(mid.clone(), tok.clone(), "preview", "https://preview.example/shop").await["allowed"], true);
     let (st, e) = t.relay_api(&w.machine, "POST", "/relay/report", json!({"message_id": mid, "reply_token": tok, "kind": "final", "text": "done"})).await;
     assert_eq!(st, 409, "{e}");

@@ -627,7 +627,7 @@ async fn action(app: &App, account: &str, m: &domain::Message, p: &domain::Proje
     let record = |state: &'static str| {
         // Rechecked as it is recorded: a Mark done or a cancel meanwhile records nothing.
         sqlx::query("INSERT INTO link_actions (id, conversation_id, message_id, link_id, action, state, text, url)
-            SELECT $1,$2,$3,$4,$5,$6::text,$7,$8 WHERE $6::text <> 'allowed' OR EXISTS (SELECT 1 FROM messages WHERE id=$3 AND stage IN ('dispatched','accepted','submitted','working') AND NOT agent_idle)")
+            SELECT $1,$2,$3,$4,$5,$6::text,$7,$8 WHERE $6::text <> 'allowed' OR EXISTS (SELECT 1 FROM messages WHERE id=$3 AND stage IN ('dispatched','accepted','submitted','working'))")
             .bind(crate::app::id("la")).bind(&m.conversation_id).bind(&m.id).bind(&agent.link_id).bind(name).bind(state).bind(text).bind(&url)
     };
     let answer = |allowed: bool, say: String| Ok(Json(json!({"ok": true, "allowed": allowed, "answer": say})));
@@ -637,7 +637,9 @@ async fn action(app: &App, account: &str, m: &domain::Message, p: &domain::Proje
     sqlx::query("SELECT 1 FROM conversations WHERE id=$1 FOR UPDATE").bind(&m.conversation_id).execute(&mut *tx).await?;
     // The message row too, read fresh: a Mark done or a cancel either lands before this
     // (and the action is refused) or waits until the action is recorded.
-    let working: bool = sqlx::query_scalar("SELECT stage IN ('dispatched','accepted','submitted','working') AND NOT agent_idle FROM messages WHERE id=$1 FOR UPDATE")
+    // A stopped agent (agent_idle) may act too: the developer can tell it to carry on, and the
+    // relay never reports that. Mark done moves the stage, so it still stops actions.
+    let working: bool = sqlx::query_scalar("SELECT stage IN ('dispatched','accepted','submitted','working') FROM messages WHERE id=$1 FOR UPDATE")
         .bind(&m.id).fetch_one(&mut *tx).await?;
     if !working {
         return Err(Fail::new(409, "this message changed meanwhile"));
