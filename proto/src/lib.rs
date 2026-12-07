@@ -615,7 +615,7 @@ this, refuse that part and say so in your reply.\n{deploy}{link}{decision}\
         link = e.link.map(|l| link_lines(l, e.message_id)).unwrap_or_default(),
         decision = match e.decision {
             Some((a, true)) => format!("Substrate: the person approved {a}. The block below is their answer. Ask Substrate again before\n\
-you do it: substrate action {} {a} --text \"…\".\n", e.message_id),
+you do it, with the same --text and --url you asked with: substrate action {} {a} --text \"…\".\n", e.message_id),
             Some((a, false)) => format!("Substrate: the person did not approve {a}. Do not do it. The block below is their answer.\n"),
             None => String::new(),
         },

@@ -95,6 +95,12 @@ pub async fn visitor(app: &AppInner, l: &Resolved, token: &str) -> Result<String
     }
     let acc = id("a");
     let mut tx = app.db.begin().await?;
+    // The same lock as update(): a change to the link's projects or permissions waits, so
+    // the memberships copied below are the current ones.
+    let live: Option<i32> = sqlx::query_scalar("SELECT 1 FROM access_links WHERE id=$1 AND NOT revoked AND expires_at > now() FOR UPDATE").bind(&l.link_id).fetch_optional(&mut *tx).await?;
+    if live.is_none() {
+        return Err(Fail::new(400, "this session is not valid; open the link again"));
+    }
     sqlx::query("INSERT INTO accounts (id, email, name) VALUES ($1,$2,$3)")
         .bind(&acc).bind(format!("{acc}@links.substrate.invalid")).bind(format!("{} · {}", l.label, &acc[acc.len().saturating_sub(4)..])).execute(&mut *tx).await?;
     // Two first calls with one token: the second waits here, inserts nothing and takes the first's account.
@@ -107,7 +113,7 @@ pub async fn visitor(app: &AppInner, l: &Resolved, token: &str) -> Result<String
     }
     sqlx::query("INSERT INTO link_visitors (account_id, link_id) VALUES ($1,$2)").bind(&acc).bind(&l.link_id).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO members (project_id, account_id, role, trusted_auto, invite_id, can_deploy_test, can_deploy_prod)
-                 SELECT project_id, $1, 'tester', trusted_auto, invite_id, can_deploy_test, can_deploy_prod FROM members WHERE account_id=$2 AND role='tester'")
+                 SELECT project_id, $1, 'tester', false, invite_id, can_deploy_test, can_deploy_prod FROM members WHERE account_id=$2 AND role='tester'")
         .bind(&acc).bind(&l.account).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(acc)
@@ -196,6 +202,15 @@ impl AgentInput {
         let actions = if actions.iter().all(|(_, l)| l == "no") { vec![] } else { actions };
         Ok(AgentInput { shared: f.contains_key("shared"), instructions: text("instructions", 4000, "instructions")?, pre_steps: lines("pre_steps", "steps before the task")?,
             post_steps: lines("post_steps", "steps after the task")?, actions })
+    }
+
+    /// What was typed, unchecked: only to show the form again after a refusal.
+    pub fn typed(f: &HashMap<String, String>) -> AgentInput {
+        let t = |k: &str| f.get(k).cloned().unwrap_or_default();
+        AgentInput {
+            shared: f.contains_key("shared"), instructions: t("instructions"), pre_steps: t("pre_steps"), post_steps: t("post_steps"),
+            actions: substrate_proto::ACTIONS.iter().filter_map(|(n, _)| f.get(&format!("act_{n}")).map(|l| (n.to_string(), l.clone()))).collect(),
+        }
     }
 
     fn actions_json(&self) -> Value {
@@ -482,42 +497,59 @@ pub async fn new_page(State(app): State<App>, User(a): User, axum::extract::Quer
     let projects = sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE owner_id=$1 ORDER BY name").bind(&a.id).fetch_all(&app.db).await?;
     let preset = q.get("preset").map(String::as_str) == Some("preview");
     let agent = if preset { preview_preset() } else { AgentInput::default() };
-    Ok(Html(layout("New session", Some(&a), None, html! {
+    Ok(new_form(&a, &projects, None, &agent, preset, q.get("flash").map(String::as_str)))
+}
+
+/// The new-session form. After a refused submit, `sent` holds what the developer typed
+/// and `error` why it was refused, so nothing typed is lost.
+fn new_form(a: &crate::auth::Account, projects: &[Project], sent: Option<&HashMap<String, String>>, agent: &AgentInput, open: bool, error: Option<&str>) -> Response {
+    let on = |k: &str, default: bool| sent.map_or(default, |f| f.contains_key(k));
+    let label = sent.and_then(|f| f.get("label")).map(String::as_str).unwrap_or("");
+    let days = sent.and_then(|f| f.get("days")).map(String::as_str).unwrap_or("30");
+    let perms = [on("read", true), on("deploys", true), on("files", true), on("auto", false), on("deploy_test", false), on("deploy_prod", false)];
+    let preset = open || sent.is_some_and(|_| !agent.instructions.is_empty() || !agent.pre_steps.is_empty() || !agent.post_steps.is_empty() || !agent.actions.is_empty() || agent.shared);
+    Html(layout("New session", Some(a), None, html! {
         div.stack style="padding:12px 0 48px" {
-            @if let Some(msg) = q.get("flash") { (crate::web::notice("ok", html! { (msg) })) }
+            @if let Some(msg) = error { (crate::web::notice("bad", html! { (msg) })) }
             div.crumbs { a href="/sessions" style="text-decoration:none" { "Sessions" } span.sep { "/" } span.muted { "New session" } }
             h1 { "New session" }
             @if projects.is_empty() {
                 div.card { h3 { "Add a project first" } p.muted { "A link gives access to projects. Install the relay: each agent in Herdr gets a project." } }
             } @else {
                 form.card.stack method="post" action="/sessions" {
-                    (csrf(&a))
-                    div.field { label for="ll" { "Person or team" } input id="ll" type="text" name="label" required maxlength="64" placeholder="Sarah, or Design team"; }
+                    (csrf(a))
+                    div.field { label for="ll" { "Person or team" } input id="ll" type="text" name="label" required maxlength="64" placeholder="Sarah, or Design team" value=(label); }
                     div.field {
                         label { "Projects" }
-                        @for p in &projects {
-                            label.row style="font-weight:400" { input type="checkbox" name=(format!("p_{}", p.id)); (picon(&p.id, &p.name, &p.icon_etag, 22)) (p.name) span.muted.mono { (p.handle) } }
+                        @for p in projects {
+                            label.row style="font-weight:400" { input type="checkbox" name=(format!("p_{}", p.id)) checked[on(&format!("p_{}", p.id), false)]; (picon(&p.id, &p.name, &p.icon_etag, 22)) (p.name) span.muted.mono { (p.handle) } }
                         }
                     }
-                    (perm_fields([true, true, true, false, false, false], [false; 6]))
-                    details.edit open[preset] {
+                    (perm_fields(perms, [false; 6]))
+                    details.edit.card open[preset] {
                         summary { (ic("zap")) span { "Agent: instructions, steps and what it may do" } span.chev { (ic("chevron-down")) } }
                         div.stack style="margin-top:12px" {
-                            @if !preset { a href="/sessions/new?preset=preview" style="font-size:14px" { "Start from: preview first, publish after approval, then clean up" } }
-                            (agent_fields(Some(agent.shared), &agent))
+                            @if !preset && sent.is_none() { a href="/sessions/new?preset=preview" style="font-size:14px" { "Start from: preview first, publish after approval, then clean up" } }
+                            (agent_fields(Some(agent.shared), agent))
                         }
                     }
-                    div.field { label for="ld" { "Expires" } select id="ld" name="days" { option value="7" { "in 7 days" } option value="30" selected { "in 30 days" } option value="90" { "in 90 days" } option value="365" { "in a year" } } }
+                    div.field { label for="ld" { "Expires" } select id="ld" name="days" { @for (v, t) in [("7", "in 7 days"), ("30", "in 30 days"), ("90", "in 90 days"), ("365", "in a year")] { option value=(v) selected[v == days] { (t) } } } }
                     div.row { button.btn.primary type="submit" { (ic("link")) "Create link" } a.btn.tertiary href="/sessions" { "Cancel" } }
                 }
             }
         }
-    }).into_string()).into_response())
+    }).into_string()).into_response()
 }
 
 /// GET /sessions/{lid}: one session: what it reaches and may do, what waits for
 /// approval, and everything its holder sent and got back.
 pub async fn detail(State(app): State<App>, User(a): User, Path(lid): Path<String>, axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>) -> Result<Response, Fail> {
+    detail_view(&app, a, lid, q, None).await
+}
+
+/// The session page; `typed` refills the agent editor after a refused save.
+async fn detail_view(app: &App, a: crate::auth::Account, lid: String, q: HashMap<String, String>, typed: Option<AgentInput>) -> Result<Response, Fail> {
+    let app = app.clone();
     let l = sqlx::query_as::<_, LinkRow>(
         "SELECT l.id, l.account_id, l.label, l.can_read, l.can_deploys, l.can_files, l.auto, l.expires_at, l.last_used_at,
                 l.shared, l.instructions, l.pre_steps, l.post_steps, l.actions, (SELECT count(*) FROM link_visitors v WHERE v.link_id=l.id) AS visitors,
@@ -575,7 +607,7 @@ pub async fn detail(State(app): State<App>, User(a): User, Path(lid): Path<Strin
                     @if l.shared { ", " (l.visitors) @if l.visitors == 1 { " person so far" } @else { " people so far" } } }
             }
             @if live {
-                @let agent = AgentInput { shared: l.shared, instructions: l.instructions.clone(), pre_steps: l.pre_steps.clone(), post_steps: l.post_steps.clone(), actions: actions_of(&l.actions) };
+                @let agent = typed.clone().unwrap_or_else(|| AgentInput { shared: l.shared, instructions: l.instructions.clone(), pre_steps: l.pre_steps.clone(), post_steps: l.post_steps.clone(), actions: actions_of(&l.actions) });
                 details.edit.card id="agent" open[q.contains_key("agent")] {
                     summary { (ic("zap")) span { "Agent: instructions, steps and what it may do" } span.chev { (ic("chevron-down")) } }
                     form.stack method="post" action=(format!("/sessions/{}/agent", l.id)) style="margin-top:12px" {
@@ -670,7 +702,14 @@ pub async fn create_post(State(app): State<App>, headers: HeaderMap, User(a): Us
     };
     match made {
         Ok((secret, shared)) => Ok(created(&app, &a, label.trim(), &secret, shared)),
-        Err(Fail(_, msg)) => Ok(Redirect::to(&format!("/sessions/new?flash={}", urlencoding::encode(&msg))).into_response()),
+        // Refused: the same form again with what was typed and why, never an empty one.
+        Err(Fail(_, msg)) => {
+            let agent = AgentInput::typed(&f);
+            let all = sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE owner_id=$1 ORDER BY name").bind(&a.id).fetch_all(&app.db).await?;
+            let mut r = new_form(&a, &all, Some(&f), &agent, true, Some(&msg));
+            *r.status_mut() = axum::http::StatusCode::UNPROCESSABLE_ENTITY;
+            Ok(r)
+        }
     }
 }
 
@@ -758,7 +797,13 @@ pub async fn agent_post(State(app): State<App>, headers: HeaderMap, User(a): Use
     };
     match saved {
         Ok(()) => Ok(Redirect::to(&format!("/sessions/{lid}?flash=Saved.")).into_response()),
-        Err(Fail(c, msg)) if c == axum::http::StatusCode::BAD_REQUEST => Ok(Redirect::to(&format!("/sessions/{lid}?agent=1&agent_error={}#agent", urlencoding::encode(&msg))).into_response()),
+        // Refused: the page again with the editor open, the reason and what was typed.
+        Err(Fail(c, msg)) if c == axum::http::StatusCode::BAD_REQUEST => {
+            let q = HashMap::from([("agent".to_string(), "1".to_string()), ("agent_error".to_string(), msg)]);
+            let mut r = detail_view(&app, a, lid, q, Some(AgentInput::typed(&f))).await?;
+            *r.status_mut() = axum::http::StatusCode::UNPROCESSABLE_ENTITY;
+            Ok(r)
+        }
         Err(e) => Err(e),
     }
 }

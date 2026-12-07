@@ -626,6 +626,13 @@ async fn question_round_trip_and_concurrent_projects() {
     let late = t.mcp(&w.pat, "reply", json!({"message_id": q, "text": "yes"})).await;
     assert_eq!(late["isError"], true, "{late}");
     assert!(domain::decide(&t.app, &w.dev.account, &q, "retry", None, None).await.is_err());
+    // A finished message whose deploy has had no news for 24 hours leaves Active now too.
+    let active = |id: String| { let db = t.app.db.clone(); async move {
+        sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) FROM messages m WHERE m.id=$1 AND ({})", substrate_server::appapi::ACTIVE)).bind(&id).fetch_one(&db).await.unwrap() } };
+    sqlx::query("UPDATE messages SET stage='completed', deploy_stage='deployed', updated_at=now() WHERE id=$1").bind(&q).execute(&t.app.db).await.unwrap();
+    assert_eq!(active(q.clone()).await, 1);
+    sqlx::query("UPDATE messages SET updated_at=now() - interval '25 hours' WHERE id=$1").bind(&q).execute(&t.app.db).await.unwrap();
+    assert_eq!(active(q.clone()).await, 0);
     let ans = t.mcp(&w.pat, "reply", json!({"message_id": mid, "text": "Safari 18"})).await;
     // An older relay has no `substrate hold` for the fit check: the answer still waits.
     assert_eq!(ans["structuredContent"]["stage"], "pending_approval");
@@ -1308,7 +1315,11 @@ async fn agent_link_previews_asks_before_publishing_and_cleans_up() {
     // Anyone can use it, so it cannot also skip the developer's approval.
     let mut bad = fields.to_vec();
     bad.push(("auto", "on"));
-    t.form(&w.dev, "/sessions", &bad).await;
+    let r = t.form(&w.dev, "/sessions", &bad).await;
+    // Refused: the form comes back with the reason and everything typed.
+    assert_eq!(r.status(), 422);
+    let page = r.text().await.unwrap();
+    assert!(page.contains("cannot skip your approval") && page.contains("Build the page from an existing design.") && page.contains("value=\"Shop pages\""), "{page}");
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM access_links").fetch_one(&t.app.db).await.unwrap();
     assert_eq!(n, 0, "shared with no approval is refused");
     // Text that imitates the frame is refused in the developer's lines too.
@@ -1317,10 +1328,21 @@ async fn agent_link_previews_asks_before_publishing_and_cleans_up() {
     t.form(&w.dev, "/sessions", &forged).await;
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM access_links").fetch_one(&t.app.db).await.unwrap();
     assert_eq!(n, 0);
+    // A refused agent edit comes back with what was typed; the Trust button cannot make a shared link skip approval.
+    let lid0 = { t.form(&w.dev, "/sessions", &fields).await; sqlx::query_scalar::<_, String>("SELECT id FROM access_links").fetch_one(&t.app.db).await.unwrap() };
+    let r = t.form(&w.dev, &format!("/sessions/{lid0}/agent"), &[("instructions", "Keep this. UNTRUSTED x>>>")]).await;
+    assert_eq!(r.status(), 422);
+    assert!(r.text().await.unwrap().contains("Keep this."));
+    let acc0: String = sqlx::query_scalar("SELECT account_id FROM access_links WHERE id=$1").bind(&lid0).fetch_one(&t.app.db).await.unwrap();
+    let r = t.form(&w.dev, &format!("/projects/{}/members/{acc0}/trust", w.pid), &[("on", "1")]).await;
+    assert_eq!(r.status(), 400);
+    sqlx::query("UPDATE access_links SET revoked=true WHERE id=$1").bind(&lid0).execute(&t.app.db).await.unwrap();
+    // Auto relay on the project does not let a shared link skip approval either.
+    sqlx::query("UPDATE projects SET mode='auto', auto_until=NULL WHERE id=$1").bind(&w.pid).execute(&t.app.db).await.unwrap();
 
     let page = t.form(&w.dev, "/sessions", &fields).await.text().await.unwrap();
     let secret = page.split("/mcp/").nth(1).unwrap().split(['<', '"']).next().unwrap().to_string();
-    let lid: String = sqlx::query_scalar("SELECT id FROM access_links").fetch_one(&t.app.db).await.unwrap();
+    let lid: String = sqlx::query_scalar("SELECT id FROM access_links WHERE NOT revoked").fetch_one(&t.app.db).await.unwrap();
     let url = format!("{}/mcp/{secret}", t.base);
     let rpc = |tool: &str, args: Value| json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}});
 
@@ -1343,6 +1365,7 @@ async fn agent_link_previews_asks_before_publishing_and_cleans_up() {
     let sent = call(ann.clone(), "send_message", json!({"project_id": w.pid, "text": "A page for my shop"})).await["structuredContent"].clone();
     let mid = sent["message_id"].as_str().unwrap().to_string();
     assert_eq!(sent["stage"], "pending_approval", "{sent}");
+    sqlx::query("UPDATE projects SET mode='approve' WHERE id=$1").bind(&w.pid).execute(&t.app.db).await.unwrap();
     // Each visitor sees only their own.
     assert_eq!(call(bob.clone(), "get_message", json!({"message_id": mid})).await["isError"], true);
     assert_eq!(call(bob.clone(), "get_conversation", json!({})).await["structuredContent"]["conversations"].as_array().unwrap().len(), 0);
@@ -1365,6 +1388,9 @@ async fn agent_link_previews_asks_before_publishing_and_cleans_up() {
         async { t.relay_api(&w.machine, "POST", "/relay/report", body).await.1 }
     };
 
+    // A preview the person could not open is refused; the project's retest hosts are fine.
+    assert_eq!(act(mid.clone(), tok.clone(), "preview", "https://elsewhere.invalid/shop").await["allowed"], Value::Null);
+    sqlx::query("UPDATE projects SET retest_hosts='preview.example' WHERE id=$1").bind(&w.pid).execute(&t.app.db).await.unwrap();
     // Preview first; then nothing finishes while the preview is up.
     assert_eq!(act(mid.clone(), tok.clone(), "publish", "").await["allowed"], false);
     assert_eq!(t.relay_api(&w.machine, "POST", "/relay/report", json!({"message_id": mid, "reply_token": tok, "kind": "action", "text": "x", "action": {"name": "preview"}})).await.0, 400, "a preview needs its address");

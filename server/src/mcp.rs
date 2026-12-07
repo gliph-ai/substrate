@@ -333,16 +333,9 @@ async fn call(app: &AppInner, account: &str, client: &str, name: &str, a: &Value
             if m.stage != "awaiting_sender" {
                 return Err(Fail::new(409, "the agent is not waiting for an answer on that message"));
             }
-            domain::answer_question(app, &m.id).await?;
             // An approval request is decided here, by the person, explicitly: no `approve: true`, no approval.
             let approve = a.get("approve").and_then(|v| v.as_bool()).unwrap_or(false);
-            let action: Option<String> = sqlx::query_scalar("UPDATE link_actions SET state=$2, decided_at=now() WHERE message_id=$1 AND state='asked' RETURNING action")
-                .bind(&m.id).bind(if approve { "approved" } else { "declined" }).fetch_optional(&app.db).await?;
-            let answer = domain::create_message(app, NewMessage {
-                project_id: &m.project_id, sender_id: account, sender_label: "", client_name: client,
-                conversation_id: Some(&m.conversation_id), kind: "answer", text: s(a, "text"), idem_key: "", attachment_ids: &[], deploy: None,
-                decision: action.as_deref().map(|x| (x, approve)),
-            }).await?;
+            let answer = domain::answer(app, &m, account, client, s(a, "text"), approve).await?;
             domain::status_block(app, &answer, 0, true).await
         }
         "get_conversation" => {

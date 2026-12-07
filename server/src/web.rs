@@ -947,6 +947,12 @@ pub async fn member_trust(State(app): State<App>, headers: HeaderMap, User(a): U
     check_csrf(&app, &headers, &a, &f.csrf)?;
     domain::require_owner(&app, &pid, &a.id).await?;
     let on = f.on == "1";
+    // Anyone can use a shared link, so neither it nor its visitors can skip approval.
+    let shared: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM access_links WHERE account_id=$1 AND shared) OR EXISTS (SELECT 1 FROM link_visitors WHERE account_id=$1)")
+        .bind(&aid).fetch_one(&app.db).await?;
+    if on && shared {
+        return Err(Fail::new(400, "A link that anyone can use cannot skip your approval."));
+    }
     sqlx::query("UPDATE members SET trusted_auto=$3 WHERE project_id=$1 AND account_id=$2 AND role='tester'").bind(&pid).bind(&aid).bind(on).execute(&app.db).await?;
     // A session's "no approval" mirrors its projects: on while any of them trusts it.
     sqlx::query("UPDATE access_links SET auto=(SELECT bool_or(trusted_auto) FROM members WHERE account_id=$1) WHERE account_id=$1").bind(&aid).execute(&app.db).await?;
@@ -1069,6 +1075,7 @@ pub async fn conversation(State(app): State<App>, User(a): User, Path(cid): Path
     let online = app.machine_online(&p.machine_id);
     let latest = msgs.last();
     let own_host = app.cfg.host();
+    let asked = match latest { Some(m) if m.stage == "awaiting_sender" && !owner => domain::asked_action(&app, m).await?, _ => None };
     let status = match latest { Some(m) => Some(domain::status_block(&app, m, i64::MAX, !owner).await?), None => None };
 
     Ok(Html(layout(&title, Some(&a), Some(format!("/conversations/{cid}/live")), html! {
@@ -1084,8 +1091,19 @@ pub async fn conversation(State(app): State<App>, User(a): User, Path(cid): Path
                         form.card method="post" action=(format!("/conversations/{cid}/answer")) {
                             (csrf(&a))
                             h3 { "Answer the agent's question" }
-                            label.sr for="answer" { "Your answer" }
-                            textarea id="answer" name="text" required maxlength="8000" {}
+                            p style="white-space:pre-wrap" { (crate::safety::defang_links(&m.question, &own_host, &p.retest_hosts)) }
+                            @if let Some((action, url)) = &asked {
+                                @if crate::safety::host_allowed(url, &own_host, &p.retest_hosts) { p { a href=(url) target="_blank" rel="noopener" { (ic("link")) "Open the preview" } } }
+                                div.row {
+                                    label.row style="font-weight:400" { input type="radio" name="approve" value="1" required; "Yes, " (action) }
+                                    label.row style="font-weight:400" { input type="radio" name="approve" value="0"; "No" }
+                                }
+                                label for="answer" { "What to change (optional)" }
+                                textarea id="answer" name="text" maxlength="8000" {}
+                            } @else {
+                                label.sr for="answer" { "Your answer" }
+                                textarea id="answer" name="text" required maxlength="8000" {}
+                            }
                             div.row { button.btn.primary type="submit" { (ic("send")) "Send answer" } }
                         }
                     }
@@ -1467,6 +1485,8 @@ pub async fn release_held(State(app): State<App>, headers: HeaderMap, User(a): U
 pub struct AnswerForm {
     csrf: String,
     text: String,
+    /// Only on a question that asks to approve an action: the person ticked yes.
+    approve: Option<String>,
 }
 
 pub async fn answer(State(app): State<App>, headers: HeaderMap, User(a): User, Path(cid): Path<String>, Form(f): Form<AnswerForm>) -> Result<Response, Fail> {
@@ -1476,11 +1496,10 @@ pub async fn answer(State(app): State<App>, headers: HeaderMap, User(a): User, P
     if m.sender_id != a.id {
         return Err(Fail::new(403, "only the person the question was for can answer it"));
     }
-    domain::answer_question(&app, &m.id).await?;
-    domain::create_message(&app, domain::NewMessage {
-        project_id: &m.project_id, sender_id: &a.id, sender_label: "", client_name: "Substrate web", conversation_id: Some(&cid),
-        kind: "answer", text: &f.text, idem_key: "", attachment_ids: &[], deploy: None, decision: None,
-    }).await?;
+    // The same decision as MCP `reply`: no tick, no approval.
+    let approve = f.approve.as_deref() == Some("1");
+    let text = match (f.text.trim(), f.approve.as_deref()) { ("", Some("1")) => "Yes.", ("", Some(_)) => "No.", (t, _) => t };
+    domain::answer(&app, &m, &a.id, "Substrate web", text, approve).await?;
     Ok(Redirect::to(&format!("/conversations/{cid}")).into_response())
 }
 

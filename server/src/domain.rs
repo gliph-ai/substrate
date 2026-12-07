@@ -164,7 +164,9 @@ pub async fn add_event(
         .bind(conv).fetch_one(&mut *tx).await?;
     // The update above holds the conversation's row lock, which Mark done takes too: an agent's
     // news never lands after the developer closed the message.
-    if matches!((actor_kind, kind), ("agent", "progress" | "reply") | ("developer", "note")) {
+    // An action's own event is exempt: the action itself was recorded under these locks before
+    // any Mark done, so its event belongs in the conversation even if the close came in between.
+    if matches!((actor_kind, kind), ("agent", "progress" | "reply") | ("developer", "note")) && data.get("action").is_none() {
         let closed: bool = sqlx::query_scalar("SELECT stage='completed' AND agent_idle FROM messages WHERE id=$1").bind(msg).fetch_one(&mut *tx).await?;
         if closed {
             return Err(Fail::new(409, format!("{msg} is already done; the developer closed it. Tell the developer in this session instead.")));
@@ -231,13 +233,42 @@ pub fn brand(name: &str) -> Option<&'static str> {
     }
 }
 
-/// The tester answers the agent's question, unless the 24-hour expiry won the race.
-pub async fn answer_question(app: &AppInner, mid: &str) -> Result<(), Fail> {
-    let n = sqlx::query("UPDATE messages SET stage='answered', updated_at=now() WHERE id=$1 AND stage='awaiting_sender' AND (asked_at IS NULL OR asked_at >= now() - interval '24 hours')").bind(mid).execute(&app.db).await?.rows_affected();
+/// What the agent asks the person to approve on this message, if anything: the action,
+/// and the preview to look at first (the one asked with, else the conversation's live preview).
+pub async fn asked_action(app: &AppInner, m: &Message) -> Result<Option<(String, String)>, Fail> {
+    Ok(sqlx::query_as("SELECT a.action, COALESCE(NULLIF(a.url, ''), (SELECT p.url FROM link_actions p WHERE p.conversation_id=a.conversation_id AND p.action='preview' AND p.state='allowed' ORDER BY p.created_at DESC LIMIT 1), '')
+                       FROM link_actions a WHERE a.message_id=$1 AND a.state='asked' ORDER BY a.created_at DESC LIMIT 1")
+        .bind(&m.id).fetch_optional(&app.db).await?)
+}
+
+/// The person answers the agent's question on `m`: the question closes (unless the 24-hour
+/// expiry won the race), an asked action is approved only on an explicit `approve`, and the
+/// answer becomes a new message. If the new message is refused (a rate limit, say), the
+/// question and the asked action open again, so the person can retry and nothing stays spendable.
+pub async fn answer(app: &AppInner, m: &Message, sender: &str, client: &str, text: &str, approve: bool) -> Result<Message, Fail> {
+    // Under the conversation lock that agent actions take, so a new preview either stales
+    // this approval after it is written or comes after it.
+    let mut tx = app.db.begin().await?;
+    sqlx::query("SELECT 1 FROM conversations WHERE id=$1 FOR UPDATE").bind(&m.conversation_id).execute(&mut *tx).await?;
+    let n = sqlx::query("UPDATE messages SET stage='answered', updated_at=now() WHERE id=$1 AND stage='awaiting_sender' AND (asked_at IS NULL OR asked_at >= now() - interval '24 hours')").bind(&m.id).execute(&mut *tx).await?.rows_affected();
     if n == 0 {
         return Err(Fail::new(409, "the agent is not waiting for an answer on that message"));
     }
-    Ok(())
+    let action: Option<String> = sqlx::query_scalar("UPDATE link_actions SET state=$2, decided_at=now() WHERE message_id=$1 AND state='asked' RETURNING action")
+        .bind(&m.id).bind(if approve { "approved" } else { "declined" }).fetch_optional(&mut *tx).await?;
+    tx.commit().await?;
+    let made = create_message(app, NewMessage {
+        project_id: &m.project_id, sender_id: sender, sender_label: "", client_name: client, conversation_id: Some(&m.conversation_id),
+        kind: "answer", text, idem_key: "", attachment_ids: &[], deploy: None, decision: action.as_deref().map(|x| (x, approve)),
+    }).await;
+    if made.is_err() {
+        sqlx::query("UPDATE messages SET stage='awaiting_sender', updated_at=now() WHERE id=$1 AND stage='answered'").bind(&m.id).execute(&app.db).await?;
+        if action.is_some() {
+            sqlx::query("UPDATE link_actions SET state='asked', decided_at=NULL WHERE id=(SELECT id FROM link_actions WHERE message_id=$1 AND state IN ('approved','declined') ORDER BY decided_at DESC LIMIT 1)")
+                .bind(&m.id).execute(&app.db).await?;
+        }
+    }
+    made
 }
 
 pub async fn set_stage(app: &AppInner, mid: &str, stage: &str) -> Result<(), Fail> {
@@ -353,7 +384,14 @@ pub async fn create_message(app: &AppInner, m: NewMessage<'_>) -> Result<Message
     let followup = can_hold && approved && !sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM messages WHERE conversation_id=$1 AND stage IN ('pending_approval','held','reviewing'))")
         .bind(&conv).fetch_one(&mut *tx).await?;
-    let auto = role == "owner" || p.auto_active() || trusted;
+    // Anyone can use a shared link, so each new request from it waits for the developer,
+    // whatever auto relay or trust says. By product decision, a follow-up in a conversation
+    // the developer already approved stays pre-approved (with the agent's fit check), for
+    // shared links too: the approval covers that conversation's context.
+    let shared_link: bool = role != "owner" && sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM access_links WHERE account_id=$1 AND shared) OR EXISTS (SELECT 1 FROM link_visitors WHERE account_id=$1)")
+        .bind(m.sender_id).fetch_one(&mut *tx).await?;
+    let auto = role == "owner" || (!shared_link && (p.auto_active() || trusted));
     let stage = if !flags.is_empty() { "held" } else if auto || followup { "approved" } else { "pending_approval" };
     let check = stage == "approved" && !auto;
     // What the agent may deploy while it works on this; the relay's guard enforces it.
@@ -747,9 +785,7 @@ pub async fn status_block(app: &AppInner, m: &Message, since: i64, tester: bool)
     if m.stage == "awaiting_sender" && !m.question.is_empty() && !held_reply {
         v["question"] = json!({"agent_text": safety::defang_links(&m.question, &own_host, &p.retest_hosts)});
         // The agent asks to do something on an agent link: `reply` with approve decides it.
-        let asked: Option<(String, String)> = sqlx::query_as("SELECT action, url FROM link_actions WHERE message_id=$1 AND state='asked' ORDER BY created_at DESC LIMIT 1")
-            .bind(&m.id).fetch_optional(&app.db).await?;
-        if let Some((action, url)) = asked {
+        if let Some((action, url)) = asked_action(app, m).await? {
             v["question"]["approval"] = json!({"action": action, "preview_url": if safety::host_allowed(&url, &own_host, &p.retest_hosts) { json!(url) } else { Value::Null }});
         }
     }
