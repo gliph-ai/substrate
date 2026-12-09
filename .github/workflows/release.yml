@@ -59,9 +59,9 @@ jobs:
     environment: production
     permissions:
       contents: write
+      id-token: write   # pl trades it for a one-hour Pushleft token
     env:
       V: ${{ needs.check.outputs.version }}
-      PUSHLEFT_TOKEN: ${{ secrets.PUSHLEFT_TOKEN }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v5
