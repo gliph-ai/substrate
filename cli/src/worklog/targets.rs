@@ -255,13 +255,13 @@ mod tests {
         sh(d.path(), "echo new > site/new.html");
         assert_eq!(affected(&paths), [false, true], "an untracked file");
         sh(d.path(), "git add . && git -c user.name=t -c user.email=t@example.com commit -qm two");
-        assert_eq!(affected(&paths)[0], false, "a commit of what was built changes nothing");
+        assert!(!affected(&paths)[0], "a commit of what was built changes nothing");
         sh(d.path(), "rm app/a.swift");
-        assert_eq!(affected(&paths)[0], true, "a removed file");
+        assert!(affected(&paths)[0], "a removed file");
         sh(d.path(), "git checkout -q app/a.swift");
         // A new list keeps the build mark of a kept name.
         set(&paths, cwd, &list.replace("\"true\"", "\"make\"")).unwrap();
-        assert_eq!(affected(&paths)[0], false);
+        assert!(!affected(&paths)[0]);
         assert!(built(&paths, cwd, "Nothing").is_err());
     }
 
