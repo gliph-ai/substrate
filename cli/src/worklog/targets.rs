@@ -159,6 +159,10 @@ pub fn set(paths: &Paths, cwd: &str, input: &str) -> Result<String> {
     built.retain(|name, _| targets.iter().any(|t| t.name == *name));
     let n = targets.len();
     write_private(&store_path(paths, &key), &serde_json::to_vec_pretty(&Store { targets, built })?)?;
+    if n == 0 {
+        // An agent that found no target wrote the block anyway, with an empty list (seen 2026-12-11).
+        return Ok(format!("No targets saved. This project has no builds to report: do not write a `{BLOCK}` block, in this turn or a later one."));
+    }
     Ok(format!("{n} target{} saved.", if n == 1 { "" } else { "s" }))
 }
 
@@ -202,7 +206,7 @@ pub fn instructions(paths: &Paths, cwd: &str, exe: &str) -> Option<String> {
              {{\"name\":\"Site\",\"kind\":\"web\",\"paths\":[\"site\"],\"build\":\"\",\"url\":\"https://example.test\"}}]}}. \
              `paths` are the folders whose changes need a rebuild. `build_url` is optional: an https address that returns the id of the build now behind the install link. \
              `icon` is optional: an https address of the app's icon as a PNG, on the same host as the install link or the preview (for a site, its apple-touch-icon). \
-             Use only commands and links the project already has; do not invent a release process. If the project has no such target, save an empty list and do nothing more. \
+             Use only commands and links the project already has; do not invent a release process. If the project has no such target, save an empty list, write no block and do nothing more. \
              A target whose link already serves the current code needs no first build: mark it with `{cmd} built \"<name>\"`."),
     };
     Some(format!(
@@ -220,7 +224,7 @@ pub fn instructions(paths: &Paths, cwd: &str, exe: &str) -> Option<String> {
          ```\n\
          `status` is built, failed or unchanged. List every saved target. For a failed build put the cause in `note`, one sentence. \
          `build` is the id of the build you made (a commit or a build number). Copy `icon` from the saved target when it has one. Write the JSON on one line. \
-         In a turn that changed no files, leave the block out.")
+         In a turn that changed no files, and when no targets are saved, leave the block out.")
     )
 }
 
@@ -293,7 +297,7 @@ mod tests {
         set_off(&paths, true).unwrap();
         assert!(instructions(&paths, cwd, "/bin/substrate").is_none());
         set_off(&paths, false).unwrap();
-        set(&paths, cwd, "[]").unwrap();
+        assert!(set(&paths, cwd, "[]").unwrap().contains("do not write"), "no targets, no block");
         assert!(instructions(&paths, cwd, "/bin/substrate").is_none(), "a project without targets costs nothing");
     }
 
