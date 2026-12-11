@@ -200,7 +200,7 @@ pub fn instructions(paths: &Paths, cwd: &str, exe: &str) -> Option<String> {
         Some(s) => format!("Saved targets of this project: {}.", s.targets.iter().map(|t| format!("{} ({})", t.name, t.kind)).collect::<Vec<_>>().join(", ")),
         None => format!(
             "No targets are saved for this project yet. In your first turn that changes files, find them: read the build scripts, the project files and the docs. \
-             An app target is an app this project can build and put on a device through a link. A web target is a site or web app with a preview address a person can open. \
+             An app target is an app this project can build and put on a device through a link. A script that makes a development build and serves it behind an install link (an `itms-services` manifest, an install page) is such a target even when the project also has a release process: search the scripts for one before you decide there is none. A web target is a site or web app with a preview address a person can open; a local development address counts. \
              Save them with `{cmd} set`, JSON on stdin: {{\"targets\":[{{\"name\":\"Example for iPhone\",\"kind\":\"app\",\"platform\":\"ios\",\"paths\":[\"App\",\"Packages\"],\
              \"build\":\"tools/publish.sh\",\"install\":\"https://host/ios/manifest.plist\",\"build_url\":\"https://host/ios/commit\",\"icon\":\"https://host/ios/icon.png\"}},\
              {{\"name\":\"Site\",\"kind\":\"web\",\"paths\":[\"site\"],\"build\":\"\",\"url\":\"https://example.test\"}}]}}. \
