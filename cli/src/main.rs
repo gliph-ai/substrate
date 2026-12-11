@@ -134,7 +134,7 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum TargetsCmd {
-    /// Replace the list with JSON from stdin: {"targets": [{name, kind, platform, paths, build, install, build_url, url}]}.
+    /// Replace the list with JSON from stdin: {"targets": [{name, kind, platform, paths, build, install, build_url, url, icon}]}.
     Set,
     /// Mark a target as built from the files as they are now.
     Built { name: String },

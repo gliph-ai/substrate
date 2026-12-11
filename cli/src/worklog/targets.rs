@@ -42,6 +42,9 @@ pub struct Target {
     /// Web: the preview address.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub url: String,
+    /// An https address of the app's icon (a PNG), on the host of `install` or `url`. Sidra shows it on the row.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon: String,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
@@ -116,6 +119,7 @@ pub fn validate(targets: &[Target]) -> Result<()> {
         if targets[..i].iter().any(|o| o.name == *n) {
             bail!("two targets are named \"{n}\"");
         }
+        if !t.icon.is_empty() && !is_url(&t.icon, true) { bail!("{n}: icon is an https address"); }
         match t.kind.as_str() {
             "app" => {
                 if !t.install.is_empty() && !is_url(&t.install, true) { bail!("{n}: install is an https link"); }
@@ -194,9 +198,10 @@ pub fn instructions(paths: &Paths, cwd: &str, exe: &str) -> Option<String> {
             "No targets are saved for this project yet. In your first turn that changes files, find them: read the build scripts, the project files and the docs. \
              An app target is an app this project can build and put on a device through a link. A web target is a site or web app with a preview address a person can open. \
              Save them with `{cmd} set`, JSON on stdin: {{\"targets\":[{{\"name\":\"Example for iPhone\",\"kind\":\"app\",\"platform\":\"ios\",\"paths\":[\"App\",\"Packages\"],\
-             \"build\":\"tools/publish.sh\",\"install\":\"https://host/ios/manifest.plist\",\"build_url\":\"https://host/ios/commit\"}},\
+             \"build\":\"tools/publish.sh\",\"install\":\"https://host/ios/manifest.plist\",\"build_url\":\"https://host/ios/commit\",\"icon\":\"https://host/ios/icon.png\"}},\
              {{\"name\":\"Site\",\"kind\":\"web\",\"paths\":[\"site\"],\"build\":\"\",\"url\":\"https://example.test\"}}]}}. \
              `paths` are the folders whose changes need a rebuild. `build_url` is optional: an https address that returns the id of the build now behind the install link. \
+             `icon` is optional: an https address of the app's icon as a PNG, on the same host as the install link or the preview (for a site, its apple-touch-icon). \
              Use only commands and links the project already has; do not invent a release process. If the project has no such target, save an empty list and do nothing more. \
              A target whose link already serves the current code needs no first build: mark it with `{cmd} built \"<name>\"`."),
     };
@@ -210,11 +215,11 @@ pub fn instructions(paths: &Paths, cwd: &str, exe: &str) -> Option<String> {
          ```{BLOCK}\n\
          {{\"v\":1,\"changes\":[\"one short line for each change a user can see, at most 5\"],\"targets\":[\
          {{\"name\":\"Example for iPhone\",\"kind\":\"app\",\"platform\":\"ios\",\"status\":\"built\",\"version\":\"1.4.0\",\"build\":\"4c2922b\",\
-         \"install\":\"https://host/ios/manifest.plist\",\"build_url\":\"https://host/ios/commit\",\"note\":\"\"}},\
+         \"install\":\"https://host/ios/manifest.plist\",\"build_url\":\"https://host/ios/commit\",\"icon\":\"https://host/ios/icon.png\",\"note\":\"\"}},\
          {{\"name\":\"Site\",\"kind\":\"web\",\"status\":\"unchanged\",\"url\":\"https://example.test\"}}]}}\n\
          ```\n\
          `status` is built, failed or unchanged. List every saved target. For a failed build put the cause in `note`, one sentence. \
-         `build` is the id of the build you made (a commit or a build number). Write the JSON on one line. \
+         `build` is the id of the build you made (a commit or a build number). Copy `icon` from the saved target when it has one. Write the JSON on one line. \
          In a turn that changed no files, leave the block out.")
     )
 }
@@ -266,6 +271,7 @@ mod tests {
         assert!(t(json!([{"name": "A", "kind": "app", "install": "http://x.example/a.plist"}])).is_err(), "an install link is https");
         assert!(t(json!([{"name": "A", "kind": "app", "install": "javascript:alert(1)"}])).is_err());
         assert!(t(json!([{"name": "A", "kind": "web"}])).is_err(), "a web target has a url");
+        assert!(t(json!([{"name": "A", "kind": "app", "icon": "http://x.example/icon.png"}])).is_err(), "an icon is https");
         assert!(t(json!([{"name": "A", "kind": "app", "paths": ["../other"]}])).is_err());
         assert!(t(json!([{"name": "A", "kind": "app"}, {"name": "A", "kind": "app"}])).is_err());
         assert!(t(json!([{"name": "A", "kind": "app"}, {"name": "B", "kind": "web", "url": "http://orchard.test"}])).is_ok());
