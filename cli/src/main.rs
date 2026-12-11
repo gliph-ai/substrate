@@ -121,9 +121,27 @@ enum Cmd {
         #[command(subcommand)]
         cmd: LogCmd,
     },
-    /// (Run by the agents) The work log hook: claude, codex or claude-ask.
+    /// (Run by the agents) The work log hook: claude, codex, claude-ask or start.
     #[command(hide = true)]
     Hook { agent: String },
+    /// The apps and web previews this project can build. An agent saves them, then asks here
+    /// which ones its changes touch. Without a subcommand: print them, each with `affected`.
+    Targets {
+        #[command(subcommand)]
+        cmd: Option<TargetsCmd>,
+    },
+}
+
+#[derive(Subcommand)]
+enum TargetsCmd {
+    /// Replace the list with JSON from stdin: {"targets": [{name, kind, platform, paths, build, install, build_url, url}]}.
+    Set,
+    /// Mark a target as built from the files as they are now.
+    Built { name: String },
+    /// Stop telling agents to build and report (all projects on this Mac).
+    Off,
+    /// Tell agents again.
+    On,
 }
 
 #[derive(Subcommand)]
@@ -290,6 +308,24 @@ async fn run() -> Result<()> {
         // Inside the agent's turn: no network, no sign-in, never an error.
         if let Ok(paths) = Paths::new(Paths::default_root()) {
             substrate_cli::worklog::hook::run(&paths, agent);
+        }
+        return Ok(());
+    }
+    if let Cmd::Targets { cmd } = &cli.cmd {
+        // Run by an agent at the end of its turn: local files and git only, no sign-in.
+        use substrate_cli::worklog::targets;
+        let paths = Paths::new(Paths::default_root())?;
+        let cwd = std::env::current_dir()?.to_string_lossy().to_string();
+        match cmd {
+            None => println!("{}", serde_json::to_string_pretty(&targets::show(&paths, &cwd)?)?),
+            Some(TargetsCmd::Set) => {
+                let mut input = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
+                println!("{}", targets::set(&paths, &cwd, &input)?);
+            }
+            Some(TargetsCmd::Built { name }) => println!("{}", targets::built(&paths, &cwd, name)?),
+            Some(TargetsCmd::Off) => { targets::set_off(&paths, true)?; println!("Agents get no build rules from now on. `substrate targets on` brings them back."); }
+            Some(TargetsCmd::On) => { targets::set_off(&paths, false)?; println!("Agents get the build rules in their next session."); }
         }
         return Ok(());
     }
@@ -514,7 +550,7 @@ async fn run() -> Result<()> {
             if substrate_cli::guard::install_codex(&exe)? { println!("It is added for Codex too (~/.codex/hooks.json). Open Codex and approve the new hook under /hooks once: Codex runs a hook only after you review it."); }
             else if substrate_cli::guard::installed_codex() { println!("It is already added for Codex."); }
         }
-        Cmd::Guard { cmd: None } | Cmd::Hook { .. } => unreachable!("handled before sign-in"),
+        Cmd::Guard { cmd: None } | Cmd::Hook { .. } | Cmd::Targets { .. } => unreachable!("handled before sign-in"),
         Cmd::Log { cmd } => {
             use substrate_cli::worklog::{hook, worker};
             match cmd {

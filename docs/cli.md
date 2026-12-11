@@ -53,8 +53,12 @@ Invite testers from the project page on https://substrate.gliph.sh.
 | `approve <id>` / `reject <id>` | Approves or rejects a message. |
 | `retry <id>` / `cancel <id>` | Delivers an uncertain or failed message again / cancels a message before delivery. |
 | `logs [-f]` | Shows the relay's JSON log. |
-| `log install` / `log uninstall` | Adds or removes the work log hooks in Claude Code (Stop, and PreToolUse on AskUserQuestion) and Codex (Stop). Your other hooks stay. |
+| `log install` / `log uninstall` | Adds or removes the work log hooks in Claude Code (Stop, SessionStart, and PreToolUse on AskUserQuestion) and Codex (Stop and SessionStart). Your other hooks stay. |
 | `log status` | Shows the hooks, the upload queue, the summaries that wait or failed, and the size of the local store. |
+| `targets` | Prints the apps and web previews saved for the project of the current folder, each with `affected`: true when its paths changed since its last build. |
+| `targets set` | Saves the list from JSON on stdin: `{"targets": [{name, kind, platform, paths, build, install, build_url, url}]}`. `kind` is `app` or `web`. |
+| `targets built <name>` | Marks a target as built from the files as they are now. |
+| `targets off` / `targets on` | Stops or starts the build rules for agents, for all projects on this Mac. |
 | `log backfill [--summarize] [--since 7d] [--include-exec]` | Imports the turns of the transcripts on this Mac. Without `--summarize` it imports only the stats. `--since` limits the summaries to recent turns. Codex `exec` sessions are skipped unless you add `--include-exec`. |
 
 ## Agent commands
@@ -91,6 +95,7 @@ All files are in `~/Library/Application Support/substrate/`:
 | `worklog/turns/` | each uploaded turn with its tool log, diffs and images (stays on this Mac) |
 | `worklog/jobs/` | summary jobs, and summary states the cloud did not get yet |
 | `worklog/asks/` | the open AskUserQuestion of each session, from the `claude-ask` hook |
+| `worklog/targets/` | the build and preview targets of each project, and the state of their paths at the last build |
 | `worklog/offsets/` | how far each transcript was read |
 | `worklog/hook-error.log` | errors of the hooks (a hook never stops the agent) |
 
@@ -98,7 +103,9 @@ The credentials are in the Keychain (service `sh.gliph.substrate`). On a system 
 
 ## Work log
 
-The hooks run `substrate hook claude|codex|claude-ask`. A hook reads the new turns from the agent's transcript and writes them to `worklog/queue/`. It uses no network and never stops the agent.
+The SessionStart hook (`substrate hook start`) gives the agent the rules for builds and previews. The agent saves the project's targets once with `substrate targets set`. At the end of a turn that changed files it runs `substrate targets`, rebuilds only the affected targets, and ends its reply with a `substrate-builds` block: one line of JSON with `changes` and, for each target, `status` (built, failed or unchanged), `version`, `build`, `install`, `build_url` or `url`, and `note`. Sidra shows the block as a note with an install button or a browser button. The relay runs no build. A project with an empty target list gets no rules.
+
+The hooks run `substrate hook claude|codex|claude-ask|start`. A hook reads the new turns from the agent's transcript and writes them to `worklog/queue/`. It uses no network and never stops the agent.
 
 The relay then does these steps for each turn:
 

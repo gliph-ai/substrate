@@ -1,4 +1,4 @@
-//! The agents' hooks (`substrate hook claude|codex|claude-ask`), their install, and the
+//! The agents' hooks (`substrate hook claude|codex|claude-ask|start`), their install, and the
 //! backfill of past transcripts. A hook runs inside the agent's turn: fast, quiet, no
 //! network, always exit 0. It only parses the transcript into `worklog/queue/`.
 
@@ -171,9 +171,10 @@ pub fn run(paths: &Paths, which: &str) {
     }
     let r = match which {
         "claude-ask" => ask_hook(paths),
+        "start" => start_hook(paths),
         "codex" if std::env::var("CLAUDECODE").as_deref() == Ok("1") => Ok(()), // codex run from a Claude turn belongs to that turn
         "claude" | "codex" => stop_hook(paths, which),
-        _ => Err(anyhow!("hook claude|codex|claude-ask")),
+        _ => Err(anyhow!("hook claude|codex|claude-ask|start")),
     };
     if let Err(e) = r {
         use std::io::Write;
@@ -200,6 +201,17 @@ fn stop_hook(paths: &Paths, agent: &str) -> Result<()> {
     }
     queue(paths, turns, p["cwd"].as_str().unwrap_or(""), true)?;
     write_private(&off_file, &serde_json::to_vec(&next)?)?;
+    Ok(())
+}
+
+/// SessionStart, in Claude Code and Codex: the rules for builds and previews go into the
+/// agent's context (see `targets`). Nothing is printed when they do not apply.
+fn start_hook(paths: &Paths) -> Result<()> {
+    let p = read_stdin();
+    let exe = std::env::current_exe()?.to_string_lossy().to_string();
+    if let Some(text) = super::targets::instructions(paths, p["cwd"].as_str().unwrap_or(""), &exe) {
+        println!("{}", json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}));
+    }
     Ok(())
 }
 
@@ -270,14 +282,14 @@ fn hook_cmd(exe: &str, which: &str) -> String {
 }
 
 fn is_ours(h: &Value) -> bool {
-    h["command"].as_str().is_some_and(|c| c.contains("substrate") && [" hook claude", " hook codex", " hook claude-ask"].iter().any(|e| c.ends_with(e)))
+    h["command"].as_str().is_some_and(|c| c.contains("substrate") && [" hook claude", " hook codex", " hook claude-ask", " hook start"].iter().any(|e| c.ends_with(e)))
 }
 
 /// (event, matcher, hook argument, timeout) per agent.
 fn hooks_for(agent: &str) -> &'static [(&'static str, &'static str, &'static str, u32)] {
     match agent {
-        "claude" => &[("Stop", "", "claude", 15), ("PreToolUse", "AskUserQuestion", "claude-ask", 5)],
-        _ => &[("Stop", "", "codex", 15)],
+        "claude" => &[("Stop", "", "claude", 15), ("PreToolUse", "AskUserQuestion", "claude-ask", 5), ("SessionStart", "", "start", 5)],
+        _ => &[("Stop", "", "codex", 15), ("SessionStart", "", "start", 5)],
     }
 }
 
@@ -456,6 +468,7 @@ mod tests {
         assert_eq!(v, once);
         assert_eq!(v["hooks"]["Stop"].as_array().unwrap().len(), 2);
         assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], "AskUserQuestion");
+        assert!(v["hooks"]["SessionStart"][0]["hooks"][0]["command"].as_str().unwrap().ends_with(" hook start"));
         assert!(add_hooks(&mut v, "claude", "/new/substrate").unwrap(), "a moved binary updates the command");
         assert!(v["hooks"]["Stop"][1]["hooks"][0]["command"].as_str().unwrap().starts_with("\"/new/substrate\""));
         assert!(remove_hooks(&mut v));

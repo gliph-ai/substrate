@@ -68,7 +68,7 @@ pub fn build_prompt(t: &Turn, project: &str) -> String {
             if a.url.is_empty() { String::new() } else { format!(" ({})", a.url) })).collect();
         format!("Attachments: {}\n", list.join("; "))
     };
-    let last: String = t.final_text.chars().take(6000).collect();
+    let last: String = super::targets::strip_block(&t.final_text).chars().take(6000).collect();
     format!(
         "{note}Project: {project}\nAgent: {} ({})\nDuration: {} s\nTools used: {tools}\nFiles changed:\n{files}\n\nTHE USER ASKED:\n{}\n\nTHE AGENT'S LAST MESSAGE:\n{last}\n\nLOG (time from the prompt, tool calls and messages):\n{}",
         t.agent, if t.model.is_empty() { "unknown model" } else { &t.model }, (t.duration_ms as f64 / 1000.0).round(), t.prompt, t.log

@@ -8,6 +8,7 @@ pub mod hook;
 pub mod live;
 pub mod parse;
 pub mod summarize;
+pub mod targets;
 pub mod worker;
 
 use std::collections::HashMap;
