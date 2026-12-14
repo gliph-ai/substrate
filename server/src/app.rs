@@ -22,7 +22,7 @@ pub struct Config {
     /// https://gliph.sh, for Sign in with Gliph and the plugin.
     pub gliph_url: String,
     pub gliph_plugin_token: String,
-    /// Log magic links instead of failing when no mailer is configured.
+    /// Allows an empty secret, and logs each sign-in link even when mail is set up.
     pub dev: bool,
 }
 

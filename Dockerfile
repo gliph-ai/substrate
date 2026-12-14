@@ -11,9 +11,9 @@ COPY cli cli
 RUN cargo build --release -p substrate-server --locked
 
 FROM alpine:3.22
-RUN apk add --no-cache ca-certificates && adduser -D -H -u 10001 substrate
+RUN apk add --no-cache ca-certificates && adduser -D -H -u 10001 substrate && mkdir /data && chown substrate /data
 COPY --from=build /src/target/release/substrate-server /usr/local/bin/substrate-server
 USER substrate
-ENV PORT=8080
+ENV PORT=8080 SUBSTRATE_FILES=/data
 EXPOSE 8080
 CMD ["substrate-server"]

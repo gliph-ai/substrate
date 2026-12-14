@@ -1,6 +1,6 @@
 //! Outbound email through Amazon SES v2 (the shared account gliph.sh uses,
-//! sending as noreply@substrate.gliph.sh). Unconfigured, it refuses, unless the server
-//! runs with SUBSTRATE_DEV=1, where the message is logged instead.
+//! sending as noreply@substrate.gliph.sh). Unconfigured (dev, or a self-hosted server
+//! without SES), each message goes to the server log instead.
 
 use anyhow::{bail, Result};
 use serde_json::json;
@@ -9,7 +9,6 @@ use crate::aws::{self, Creds};
 
 pub struct Mailer {
     pub ses: Option<(Creds, String)>,
-    pub dev: bool,
     /// The public site, for the logo in the HTML version.
     base: String,
     http: reqwest::Client,
@@ -82,24 +81,27 @@ impl Message<'_> {
 }
 
 impl Mailer {
-    pub fn from_env(dev: bool) -> Mailer {
+    pub fn from_env() -> Mailer {
         let key = std::env::var("SES_KEY_ID").unwrap_or_default();
         let secret = std::env::var("SES_SECRET").unwrap_or_default();
         let from = std::env::var("MAIL_FROM").unwrap_or_else(|_| "Substrate <noreply@substrate.gliph.sh>".into());
         let region = std::env::var("SES_REGION").unwrap_or_else(|_| "eu-west-1".into());
         let ses = (!key.is_empty() && !secret.is_empty()).then_some((Creds { key_id: key, secret, region }, from));
         let base = std::env::var("PUBLIC_URL").unwrap_or_else(|_| "https://substrate.gliph.sh".into());
-        Mailer { ses, dev, base, http: reqwest::Client::new() }
+        Mailer { ses, base, http: reqwest::Client::new() }
+    }
+
+    /// False on a server without SES: mail goes to the server log.
+    pub fn sends(&self) -> bool {
+        self.ses.is_some()
     }
 
     pub async fn send(&self, to: &str, m: &Message<'_>) -> Result<()> {
         let (subject, body, html) = (m.subject, m.text(), m.html(&self.base));
         let Some((creds, from)) = &self.ses else {
-            if self.dev {
-                tracing::warn!(to, subject, body = %body, "mail not configured; logged instead (SUBSTRATE_DEV)");
-                return Ok(());
-            }
-            bail!("email is not configured on this server");
+            // No mailer (dev, or a self-hosted server without SES): whoever runs the server reads it in the log.
+            tracing::warn!(to, subject, body = %body, "mail not configured; logged instead");
+            return Ok(());
         };
         let host = format!("email.{}.amazonaws.com", creds.region);
         let path = "/v2/email/outbound-emails";

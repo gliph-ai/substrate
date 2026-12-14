@@ -54,6 +54,40 @@ Each agent pane in Herdr becomes a project. Invite testers from the project page
 
 The [CLI reference](docs/cli.md) has every command and the relay's files.
 
+## Self-host
+
+You need Docker and PostgreSQL. The server is one binary. It runs the migrations when it starts.
+
+1. Build the image.
+   ```sh
+   docker build -t substrate .
+   ```
+2. Make a secret. Keep it: a new secret signs everyone out.
+   ```sh
+   SUBSTRATE_SECRET=$(openssl rand -hex 32)
+   ```
+3. Start the server. Use your database and your address.
+   ```sh
+   docker run -d --name substrate -p 8080:8080 -v substrate-files:/data \
+     -e DATABASE_URL=postgres://substrate:password@db.example.com/substrate \
+     -e PUBLIC_URL=https://substrate.example.com \
+     -e SUBSTRATE_SECRET="$SUBSTRATE_SECRET" \
+     substrate
+   ```
+4. Put HTTPS in front of port 8080 at your `PUBLIC_URL`.
+5. Sign in at your `PUBLIC_URL` with your email. Without a mail service, get the sign-in link from the server log.
+   ```sh
+   docker logs substrate 2>&1 | grep -i "sign-in"
+   ```
+6. Install the relay on your Mac and pair it with your server.
+   ```sh
+   curl -fsSL https://substrate.example.com/install | sh
+   substrate login --server https://substrate.example.com
+   substrate daemon install
+   ```
+
+The installer downloads the relay from your server. When your server has no relay builds, it downloads the official build from substrate.gliph.sh. [Server configuration](#server-configuration) has the other settings, such as mail and a file bucket.
+
 ## Develop
 
 ### Prerequisites
@@ -107,10 +141,10 @@ Each end-to-end test creates a new database on `SUBSTRATE_TEST_PG` (default `pos
 | `PUBLIC_URL` | The address that users open. An `https://` address makes the cookies Secure. |
 | `PORT` | The listen port (8080 in production, 8790 in dev). |
 | `SUBSTRATE_SECRET` | 64 hex characters. Signs the sessions and tokens. Required unless `SUBSTRATE_DEV=1`. |
-| `SUBSTRATE_DEV` | `1` writes magic links to the log and allows an empty secret. |
-| `SUBSTRATE_FILES` | The local file folder when no bucket is set (default `./data`). |
+| `SUBSTRATE_DEV` | `1` allows an empty secret and writes each sign-in link to the log. |
+| `SUBSTRATE_FILES` | The local file folder when no bucket is set (default `./data`, `/data` in the Docker image). |
 | `S3_ENDPOINT`, `S3_BUCKET`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | The attachment and release bucket. |
-| `SES_KEY_ID`, `SES_SECRET`, `SES_REGION`, `MAIL_FROM` | Magic-link mail through Amazon SES. |
+| `SES_KEY_ID`, `SES_SECRET`, `SES_REGION`, `MAIL_FROM` | Mail through Amazon SES: sign-in links, codes and invites. Without them, the server writes each email to its log. |
 | `GLIPH_URL`, `GLIPH_PLUGIN_TOKEN` | Gliph sign-in and the `/substrate` channel plugin. |
 | `APNS_KEY_PATH` (default `/secrets/apns.p8`, where Pushleft mounts the `APNS_KEY_P8` secret), `APNS_KEY_ID`, `APNS_TEAM_ID` | Approval push notifications to Sidra. Without them, the server sends no push. |
 | `SENTRY_DSN` | Errors and request timings to the Pushleft Errors page. Without it, the server sends nothing. |
@@ -118,8 +152,8 @@ Each end-to-end test creates a new database on `SUBSTRATE_TEST_PG` (default `pos
 
 ## Ship
 
-- **Server:** push to `main`. GitHub Actions runs clippy and the tests next to a held production build, then releases the build when both pass (Pushleft org `gliph`, project `substrate`, `.pl.yaml`). Migrations run when the server starts.
-- **Relay:** run `cli/release.sh`. It builds both Mac architectures and puts them in the bucket behind `/install`. To update a relay, run the installer again, then `substrate daemon restart`.
+- **Server:** push to `main`. GitHub Actions runs clippy and the tests and makes a held production build. When both pass, it releases the build (Pushleft org `gliph`, project `substrate`, `.pl.yaml`). Each job gets a one-hour Pushleft token from its GitHub ID token, so the repository stores no Pushleft token. Migrations run when the server starts.
+- **Relay:** raise `version` in `Cargo.toml` and push to `main`. The `release` workflow builds both Mac architectures, attaches them to a GitHub release and puts them in the bucket behind `/install`. To update a relay, run the installer again, then `substrate daemon restart`.
 
 [Operations](docs/operations.md) has the manual deploy, rollback, backups, logs and the runbook.
 

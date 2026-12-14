@@ -859,6 +859,9 @@ async fn app_api_code_sign_in_and_dashboard() {
     assert!(page.contains("stopped, no reply") && page.contains("Nothing is with an agent right now."), "web dashboard");
     let landing = t.http.get(format!("{}/", t.base)).send().await.unwrap().text().await.unwrap();
     assert!(landing.contains("href=\"https://github.com/gliph-ai/substrate\""), "the site links its source");
+    // A server without a mail service says where the sign-in link went.
+    let sent = t.http.post(format!("{}/login", t.base)).header("origin", &t.base).form(&[("email", "self@example.com")]).send().await.unwrap().text().await.unwrap();
+    assert!(sent.contains("Check the server log"), "{sent}");
     // The tester hears that the agent's last update is there, not only that it stopped.
     let cid0: String = sqlx::query_scalar("SELECT conversation_id FROM messages WHERE id=$1").bind(&mid).fetch_one(&t.app.db).await.unwrap();
     substrate_server::domain::add_event(&t.app, &cid0, &mid, "agent", "Claude", "progress", "Live on test. Ready to retest.", json!({"message_id": mid}), false).await.unwrap();

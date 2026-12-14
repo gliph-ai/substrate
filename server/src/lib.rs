@@ -230,11 +230,10 @@ pub fn router(app: App) -> Router {
 
 pub async fn build(db: sqlx::PgPool, cfg: app::Config) -> anyhow::Result<App> {
     sqlx::migrate!("./migrations").run(&db).await?;
-    let dev = cfg.dev;
     Ok(Arc::new(AppInner {
         db,
         cfg,
-        mail: mail::Mailer::from_env(dev),
+        mail: mail::Mailer::from_env(),
         files: files::Files::from_env(&std::env::var("SUBSTRATE_FILES").unwrap_or_else(|_| "./data".into())),
         hub: Mutex::new(HashMap::new()),
         waiters: Mutex::new(HashMap::new()),

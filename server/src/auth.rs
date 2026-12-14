@@ -177,7 +177,7 @@ pub async fn login_post(State(app): State<App>, headers: HeaderMap, Form(f): For
         tracing::warn!(%link, "dev sign-in link");
     }
     // The browser that asked holds the link's hash; only there does the link sign in by itself.
-    Ok(([(header::SET_COOKIE, set_cookie(&app, MAGIC_COOKIE, &hash(&t), 15 * 60))], web::check_email_page(&email)).into_response())
+    Ok(([(header::SET_COOKIE, set_cookie(&app, MAGIC_COOKIE, &hash(&t), 15 * 60))], web::check_email_page(&email, app.mail.sends())).into_response())
 }
 
 const MAGIC_COOKIE: &str = "substrate_magic";

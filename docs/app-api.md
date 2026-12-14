@@ -17,7 +17,7 @@ drawn with Sidra's mockup kit).
 
 The token lasts 180 days. Store it in the Keychain; keep the base URL and email outside it.
 
-## Read
+## Data
 
 | Call | Answer |
 | --- | --- |
@@ -31,7 +31,7 @@ The token lasts 180 days. Store it in the Keychain; keep the base URL and email 
 
 The badge is `counts.waiting` from `/dashboard`, refetched on each `changed`.
 
-## Act
+## Actions
 
 | Call | Answer |
 | --- | --- |

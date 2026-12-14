@@ -497,7 +497,7 @@ pub async fn login_get(State(app): State<App>, headers: HeaderMap, Query(q): Que
     login_page(&app, &q.next, None).into_response()
 }
 
-pub fn login_page(_app: &AppInner, next: &str, err: Option<&str>) -> Html<String> {
+pub fn login_page(app: &AppInner, next: &str, err: Option<&str>) -> Html<String> {
     let next = crate::auth::safe_next(next);
     Html(layout("Sign in", None, None, html! {
         div.page-horizon {}
@@ -510,21 +510,26 @@ pub fn login_page(_app: &AppInner, next: &str, err: Option<&str>) -> Html<String
                     input type="hidden" name="next" value=(next);
                     div.field { label for="email" { "Email" } input id="email" type="email" name="email" required autocomplete="email" placeholder="you@company.com"; }
                     div.row.pair {
-                        button.btn.primary type="submit" { (ic("mail")) "Send sign-in link" }
+                        button.btn.primary type="submit" { (ic("mail")) "Get sign-in link" }
                         a.btn href=(format!("/auth/gliph?next={}", urlencoding::encode(&next))) { (gliph_mark(18)) "Sign in with Gliph" }
                     }
                 }
             }
-            p.faint style="text-align:center;font-size:13px" { "We email you a link that works once." }
+            p.faint style="text-align:center;font-size:13px" { @if app.mail.sends() { "We email you a link that works once." } @else { "The link goes to the server log. It works once." } }
         }
     }).into_string())
 }
 
-pub fn check_email_page(email: &str) -> Html<String> {
-    Html(layout("Check your email", None, None, html! {
+/// `mailed` is false on a server without a mail service: the link is in the server log.
+pub fn check_email_page(email: &str, mailed: bool) -> Html<String> {
+    let title = if mailed { "Check your email" } else { "Check the server log" };
+    Html(layout(title, None, None, html! {
         div.narrow style="padding:64px 0" class="stack" {
             div style="display:flex;justify-content:center;padding:12px 0 24px" { (orb("xl")) }
-            div.card { h1 { "Check your email" } p.muted { "We sent a sign-in link to " strong { (email) } ". It works once and expires in 15 minutes." } }
+            div.card { h1 { (title) } p.muted {
+                @if mailed { "We sent a sign-in link to " strong { (email) } "." } @else { "This server has no mail service. Get the sign-in link for " strong { (email) } " from the server log." }
+                " It works once and expires in 15 minutes."
+            } }
         }
     }).into_string())
 }
@@ -1729,7 +1734,7 @@ pub async fn invite_get(State(app): State<App>, headers: HeaderMap, Path(t): Pat
                         input type="hidden" name="next" value=(format!("/invites/{t}"));
                         label.sr for="em" { "Email" }
                         input id="em" type="email" name="email" required placeholder="you@example.com" style="flex:1 1 240px;width:auto";
-                        button.btn.primary type="submit" { (ic("mail")) "Send sign-in link" }
+                        button.btn.primary type="submit" { (ic("mail")) "Get sign-in link" }
                     }
                     a href=(format!("/auth/gliph?next=/invites/{t}")) class="row" style="font-size:14px;color:#BFC8FF;text-decoration:none" { (gliph_mark(18)) "Already on Gliph? Sign in with Gliph" }
                 }
