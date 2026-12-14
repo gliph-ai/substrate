@@ -176,3 +176,7 @@ Each end-to-end test creates a new database on `SUBSTRATE_TEST_PG` (default `pos
 - [Operations](docs/operations.md): deploy, rollback, backups, logs and the runbook.
 - [App API](docs/app-api.md): the API for Sidra.
 - [Limitations and roadmap](docs/limitations.md).
+
+## Copyright
+
+© 2026 Kunba Labs B.V.

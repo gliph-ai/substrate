@@ -380,6 +380,7 @@ pub fn layout(title: &str, acct: Option<&Account>, live: Option<String>, body: M
                     footer.foot {
                         span.row style="gap:6px" { "Substrate is part of " a.row href="https://gliph.sh" style="gap:6px" { "gliph.sh" (gliph_mark(16)) } " · " a.row href=(GITHUB) style="gap:6px" { (github_mark(14)) "Source on GitHub" } }
                         span id="security" { "Your agent keeps its own permissions when you approve a message." }
+                        span { "© " (Utc::now().format("%Y")) " Kunba Labs B.V." }
                     }
                 }
             }

@@ -859,6 +859,7 @@ async fn app_api_code_sign_in_and_dashboard() {
     assert!(page.contains("stopped, no reply") && page.contains("Nothing is with an agent right now."), "web dashboard");
     let landing = t.http.get(format!("{}/", t.base)).send().await.unwrap().text().await.unwrap();
     assert!(landing.contains("href=\"https://github.com/gliph-ai/substrate\""), "the site links its source");
+    assert!(landing.contains("Kunba Labs B.V."), "the copyright");
     // A server without a mail service says where the sign-in link went.
     let sent = t.http.post(format!("{}/login", t.base)).header("origin", &t.base).form(&[("email", "self@example.com")]).send().await.unwrap().text().await.unwrap();
     assert!(sent.contains("Check the server log"), "{sent}");
