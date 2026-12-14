@@ -103,7 +103,7 @@ The credentials are in the Keychain (service `sh.gliph.substrate`). On a system 
 
 ## Work log
 
-The SessionStart hook (`substrate hook start`) gives the agent the rules for builds and previews. The agent saves the project's targets once with `substrate targets set`. At the end of a turn that changed files it runs `substrate targets`, rebuilds only the affected targets, and ends its reply with a `substrate-builds` block: one line of JSON with `changes` and, for each target, `status` (built, failed or unchanged), `version`, `build`, `install`, `build_url` or `url`, `icon` and `note`. Sidra shows the block as a note with an install button or a browser button. The relay runs no build. A project with an empty target list gets no rules.
+The SessionStart hook (`substrate hook start`) gives the agent the rules for builds and previews. The agent saves the project's targets once with `substrate targets set`. At the end of a turn that changed files it runs `substrate targets`, rebuilds only the affected targets, and ends its reply with a `substrate-builds` block: one line of JSON with `changes` and, for each target, `status` (built, failed or unchanged), `version`, `build`, `install`, `install_page`, `build_url` or `url`, `icon` and `note`. Sidra shows the block as a note with an install button or a browser button. The relay runs no build. A project with an empty target list gets no rules.
 
 The hooks run `substrate hook claude|codex|claude-ask|start`. A hook reads the new turns from the agent's transcript and writes them to `worklog/queue/`. It uses no network and never stops the agent.
 
