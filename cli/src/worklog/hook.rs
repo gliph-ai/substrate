@@ -184,6 +184,13 @@ pub fn run(paths: &Paths, which: &str) {
     }
 }
 
+/// The turn's last message. The hook's own copy wins over the transcript's: the hook can run before the
+/// agent has written its last message to the transcript, and the turn then ended on an earlier line
+/// ("Committing and building now.") without the build block that came after it.
+fn final_text(parsed: &str, hook: &str) -> String {
+    if hook.trim().is_empty() { parsed.to_string() } else { super::redact(hook) }
+}
+
 fn stop_hook(paths: &Paths, agent: &str) -> Result<()> {
     let p = read_stdin();
     let mut transcript = p["transcript_path"].as_str().map(PathBuf::from);
@@ -195,9 +202,7 @@ fn stop_hook(paths: &Paths, agent: &str) -> Result<()> {
     let prev: Option<Offset> = std::fs::read(&off_file).ok().and_then(|b| serde_json::from_slice(&b).ok());
     let (mut turns, next) = read_turns(agent, &transcript, prev.as_ref(), true)?;
     if let (Some(last), Some(m)) = (turns.last_mut(), p["last_assistant_message"].as_str()) {
-        if last.final_text.is_empty() {
-            last.final_text = super::redact(m);
-        }
+        last.final_text = final_text(&last.final_text, m);
     }
     queue(paths, turns, p["cwd"].as_str().unwrap_or(""), true)?;
     write_private(&off_file, &serde_json::to_vec(&next)?)?;
@@ -458,6 +463,13 @@ fn tail_or_head(p: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hooks_last_message_wins() {
+        assert_eq!(final_text("Building now.", "Done.\n```substrate-builds\n{}\n```"), "Done.\n```substrate-builds\n{}\n```");
+        assert_eq!(final_text("Done.", " "), "Done.");
+        assert_eq!(final_text("", "Done."), "Done.");
+    }
 
     #[test]
     fn install_keeps_other_hooks_and_is_idempotent() {
