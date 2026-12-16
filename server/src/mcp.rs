@@ -308,7 +308,7 @@ async fn call(app: &AppInner, account: &str, client: &str, name: &str, a: &Value
             let m = domain::create_message(app, NewMessage {
                 project_id: &p.id, sender_id: account, sender_label: "", client_name: client,
                 conversation_id: a.get("conversation_id").and_then(|v| v.as_str()), kind, text: s(a, "text"),
-                idem_key: &idem, attachment_ids: &ids, deploy: a.get("deploy").and_then(|v| v.as_str()).filter(|d| matches!(*d, "none" | "test" | "production")), decision: None,
+                idem_key: &idem, attachment_ids: &ids, deploy: a.get("deploy").and_then(|v| v.as_str()).filter(|d| matches!(*d, "none" | "test" | "production")), decision: None, guest: false,
             }).await?;
             domain::status_block(app, &m, 0, true).await
         }

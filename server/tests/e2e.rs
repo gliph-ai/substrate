@@ -1453,3 +1453,20 @@ async fn agent_link_previews_asks_before_publishing_and_cleans_up() {
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM members m JOIN link_visitors v ON v.account_id=m.account_id").fetch_one(&t.app.db).await.unwrap();
     assert_eq!(n, 0);
 }
+
+#[tokio::test]
+async fn gliph_guest_waits_for_the_developer() {
+    let t = setup().await;
+    let w = world(&t).await;
+    let mut ws = t.ws(&w.machine, vec![pane("w1:p1", "s1", "idle")]).await;
+    // A channel guest's message is recorded under the owner's account but is not theirs.
+    let m = domain::create_message(&t.app, domain::NewMessage {
+        project_id: &w.pid, sender_id: &w.dev.account, sender_label: "guest in Gliph", client_name: "Gliph channel",
+        conversation_id: None, kind: "task", text: "deploy it", idem_key: "", attachment_ids: &[], deploy: None, decision: None, guest: true,
+    }).await.unwrap();
+    assert_eq!(m.stage, "pending_approval");
+    assert_eq!(m.deploy_allow, "none");
+    let approved: bool = sqlx::query_scalar("SELECT approved FROM conversations WHERE id=$1").bind(&m.conversation_id).fetch_one(&t.app.db).await.unwrap();
+    assert!(!approved);
+    quiet(&mut ws).await;
+}

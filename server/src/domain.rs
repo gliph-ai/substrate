@@ -259,7 +259,7 @@ pub async fn answer(app: &AppInner, m: &Message, sender: &str, client: &str, tex
     tx.commit().await?;
     let made = create_message(app, NewMessage {
         project_id: &m.project_id, sender_id: sender, sender_label: "", client_name: client, conversation_id: Some(&m.conversation_id),
-        kind: "answer", text, idem_key: "", attachment_ids: &[], deploy: None, decision: action.as_deref().map(|x| (x, approve)),
+        kind: "answer", text, idem_key: "", attachment_ids: &[], deploy: None, decision: action.as_deref().map(|x| (x, approve)), guest: false,
     }).await;
     if made.is_err() {
         sqlx::query("UPDATE messages SET stage='awaiting_sender', updated_at=now() WHERE id=$1 AND stage='answered'").bind(&m.id).execute(&app.db).await?;
@@ -292,6 +292,9 @@ pub struct NewMessage<'a> {
     pub deploy: Option<&'a str>,
     /// On an answer to an approval request: (action, approved).
     pub decision: Option<(&'a str, bool)>,
+    /// From a Gliph channel guest, recorded under the owner's account: it is
+    /// treated as a member's message, never as the developer's own.
+    pub guest: bool,
 }
 
 pub const MESSAGE_TTL_DAYS: i64 = 7;
@@ -299,6 +302,8 @@ pub const MESSAGE_TTL_DAYS: i64 = 7;
 pub async fn create_message(app: &AppInner, m: NewMessage<'_>) -> Result<Message, Fail> {
     let p = project(app, m.project_id).await?;
     let role = role(app, &p.id, m.sender_id).await?.ok_or_else(|| Fail::new(403, "you have no access to this project"))?;
+    // The developer's own message; a guest's is recorded under their account but is not.
+    let owner = role == "owner" && !m.guest;
 
     if !m.idem_key.is_empty() {
         if let Some(existing) = sqlx::query_as::<_, Message>("SELECT * FROM messages WHERE sender_id=$1 AND idem_key=$2")
@@ -391,7 +396,7 @@ pub async fn create_message(app: &AppInner, m: NewMessage<'_>) -> Result<Message
     let shared_link: bool = role != "owner" && sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM access_links WHERE account_id=$1 AND shared) OR EXISTS (SELECT 1 FROM link_visitors WHERE account_id=$1)")
         .bind(m.sender_id).fetch_one(&mut *tx).await?;
-    let auto = role == "owner" || (!shared_link && (p.auto_active() || trusted));
+    let auto = if m.guest { p.auto_active() } else { owner || (!shared_link && (p.auto_active() || trusted)) };
     let stage = if !flags.is_empty() { "held" } else if auto || followup { "approved" } else { "pending_approval" };
     let check = stage == "approved" && !auto;
     // What the agent may deploy while it works on this; the relay's guard enforces it.
@@ -401,7 +406,7 @@ pub async fn create_message(app: &AppInner, m: NewMessage<'_>) -> Result<Message
         None => match m.conversation_id {
             Some(c) if m.kind == "answer" => sqlx::query_scalar("SELECT deploy_allow FROM messages WHERE conversation_id=$1 ORDER BY order_n DESC LIMIT 1")
                 .bind(c).fetch_optional(&mut *tx).await?.unwrap_or_else(|| "none".into()),
-            _ if role == "owner" => "production".into(),
+            _ if owner => "production".into(),
             _ => "none".into(),
         },
     };
@@ -414,7 +419,7 @@ pub async fn create_message(app: &AppInner, m: NewMessage<'_>) -> Result<Message
     .bind(&mid).bind(&conv).bind(&p.id).bind(m.sender_id).bind(&label).bind(m.client_name).bind(m.kind).bind(&text)
     .bind(&envelope).bind(m.idem_key).bind(stage).bind(flags.join(",")).bind(now() + Duration::days(MESSAGE_TTL_DAYS)).bind(&deploy).bind(check)
     .fetch_optional(&mut *tx).await?;
-    if inserted.is_some() && role == "owner" {
+    if inserted.is_some() && owner {
         // The developer writing in a conversation approves it too.
         sqlx::query("UPDATE conversations SET approved=true WHERE id=$1").bind(&conv).execute(&mut *tx).await?;
     }
@@ -435,7 +440,7 @@ pub async fn create_message(app: &AppInner, m: NewMessage<'_>) -> Result<Message
 
     let (sys, detail) = match stage {
         "held" => (format!("Held for the developer. It matched {}. The agent has not received it.", flags.join(", ")), "held"),
-        "approved" if role == "owner" => ("Sent by the developer. Queued for the agent.".to_string(), "auto"),
+        "approved" if owner => ("Sent by the developer. Queued for the agent.".to_string(), "auto"),
         "approved" if !auto => ("The developer approved this conversation. Queued for the agent without asking again; it checks this fits the work so far.".to_string(), "followup"),
         "approved" => ("Auto relay is on. Queued for the agent without approval.".to_string(), "auto"),
         _ => ("Waiting for the developer's approval. The agent has not received it yet.".to_string(), "pending"),
