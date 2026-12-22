@@ -588,7 +588,9 @@ substrate action {id} <name> --text \"what exactly\" (with preview, add --url <w
             _ => "not allowed. Do not do it",
         }));
     }
-    s.push_str("A new preview needs a new approval. After a preview, do the cleanup before the final reply.\n");
+    if l.actions.iter().any(|(n, v)| n == "preview" && v != "no") {
+        s.push_str("A new preview needs a new approval. After a preview, do the cleanup before the final reply.\n");
+    }
     s
 }
 
@@ -840,6 +842,11 @@ mod tests {
         let plain = envelope(&EnvelopeInput { link: Some(&LinkBrief { label: "x", instructions: "Be brief.", pre_steps: &[], post_steps: &[], actions: &[], can_ask: true }),
             message_id: "m9", project_handle: "p", project_path: "/w", sender: "s", client: "", text: "t", attachments: &names, nonce: "n", deploy: None, decision: None });
         assert!(plain.contains("Be brief.") && !plain.contains("substrate action") && !plain.contains("Actions on this link"));
+        assert!(head.contains("A new preview needs a new approval"));
+        // A link without previews publishes straight away: no preview line.
+        let straight = vec![("preview".to_string(), "no".to_string()), ("publish".to_string(), "yes".to_string())];
+        let live = envelope(&EnvelopeInput { link: Some(&LinkBrief { actions: &straight, ..brief }), ..e });
+        assert!(live.contains("- publish (make it live): allowed\n") && !live.contains("A new preview"));
     }
 
     #[test]
