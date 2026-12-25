@@ -30,6 +30,8 @@ async fn run() -> anyhow::Result<()> {
         secret: if secret.is_empty() { b"dev-only-secret-dev-only-secret!".to_vec() } else { secret.into_bytes() },
         gliph_url: std::env::var("GLIPH_URL").unwrap_or_else(|_| "https://gliph.sh".into()).trim_end_matches('/').to_string(),
         gliph_plugin_token: std::env::var("GLIPH_PLUGIN_TOKEN").unwrap_or_default(),
+        gliph_plugin_url: std::env::var("GLIPH_PLUGIN_URL").ok().filter(|u| !u.is_empty())
+            .unwrap_or_else(|| std::env::var("GLIPH_URL").unwrap_or_else(|_| "https://gliph.sh".into())).trim_end_matches('/').to_string(),
         dev,
         turnstile: match (std::env::var("TURNSTILE_SITE_KEY").unwrap_or_default(), std::env::var("TURNSTILE_SECRET_KEY").unwrap_or_default()) {
             (site, secret) if site.is_empty() && secret.is_empty() => None,

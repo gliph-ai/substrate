@@ -54,7 +54,7 @@ async fn register_frame(app: &App) -> anyhow::Result<String> {
 }
 
 async fn session(app: &App, rx: &mut mpsc::UnboundedReceiver<GliphOut>) -> anyhow::Result<()> {
-    let base = app.cfg.gliph_url.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1);
+    let base = app.cfg.gliph_plugin_url.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1);
     let url = format!("{base}/plugin?token={}", app.cfg.gliph_plugin_token);
     let (ws, _) = tokio_tungstenite::connect_async(url).await?;
     let (mut sink, mut stream) = ws.split();

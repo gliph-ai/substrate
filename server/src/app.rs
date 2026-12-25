@@ -22,6 +22,9 @@ pub struct Config {
     /// https://gliph.sh, for Sign in with Gliph and the plugin.
     pub gliph_url: String,
     pub gliph_plugin_token: String,
+    /// The Gliph team the plugin connects to (e.g. https://root.gliph.sh/<team>);
+    /// default `gliph_url`. Each team of a sharded Gliph has its own path.
+    pub gliph_plugin_url: String,
     /// Allows an empty secret, and logs each sign-in link even when mail is set up.
     pub dev: bool,
     /// Cloudflare Turnstile (site key, secret key). Set, it guards account creation:

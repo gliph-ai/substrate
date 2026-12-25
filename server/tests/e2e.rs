@@ -40,7 +40,7 @@ async fn setup_with(turnstile: Option<(String, String)>) -> T {
     let base = format!("http://{}", listener.local_addr().unwrap());
     std::env::set_var("SUBSTRATE_FILES", std::env::temp_dir().join(&name));
     let cfg = app::Config { public_url: base.clone(), secret: b"test-secret-test-secret-test-sec".to_vec(),
-        gliph_url: "http://127.0.0.1:9".into(), gliph_plugin_token: String::new(), dev: true, turnstile };
+        gliph_url: "http://127.0.0.1:9".into(), gliph_plugin_token: String::new(), gliph_plugin_url: "http://127.0.0.1:9".into(), dev: true, turnstile };
     let app = build(db, cfg).await.unwrap();
     let r = router(app.clone());
     tokio::spawn(async move { axum::serve(listener, r.into_make_service()).await.unwrap() });

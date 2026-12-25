@@ -27,6 +27,8 @@ roles:
     secrets:
       - { name: SUBSTRATE_SECRET, as: env }
       - { name: GLIPH_PLUGIN_TOKEN, as: env }
+      # The plugin's Gliph team address (Gliph is sharded, each team at its own path).
+      - { name: GLIPH_PLUGIN_URL, as: env }
       - { name: SES_KEY_ID, as: env }
       - { name: SES_SECRET, as: env }
       - { name: S3_ENDPOINT, as: env }

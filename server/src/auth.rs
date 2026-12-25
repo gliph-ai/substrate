@@ -172,11 +172,16 @@ pub async fn login_post(State(app): State<App>, headers: HeaderMap, Form(f): For
         return Ok(web::login_page(&app, &f.next, Some("That doesn't look like an email address.")).into_response());
     }
     let ip = crate::client_ip(&headers);
-    if !app.limiter.allow(&format!("login-ip:{ip}"), 0.1, 10.0) || !app.limiter.allow(&format!("login:{email}"), 1.0 / 60.0, 3.0) {
-        return Ok(web::login_page(&app, &f.next, Some("Too many sign-in links. Wait a few minutes.")).into_response());
+    let busy = || Ok(web::login_page(&app, &f.next, Some("Too many sign-in links. Wait a few minutes.")).into_response());
+    if !app.limiter.allow(&format!("login-ip:{ip}"), 0.1, 10.0) {
+        return busy();
     }
     if !human(&app, &f.turnstile, &ip).await {
         return Ok(web::login_page(&app, &f.next, Some("Finish the check below, then try again.")).into_response());
+    }
+    // After the check, so posts without one cannot use up another person's links.
+    if !app.limiter.allow(&format!("login:{email}"), 1.0 / 60.0, 3.0) {
+        return busy();
     }
     let t = token();
     sqlx::query("INSERT INTO tokens (hash, kind, ref, extra, expires_at) VALUES ($1,'magic',$2,$3,$4)")
@@ -312,9 +317,13 @@ pub async fn gliph_cb(State(app): State<App>, headers: HeaderMap, Query(q): Quer
     let _ = http.post(format!("{}/api/logout", app.cfg.gliph_url)).bearer_auth(&t.token).send().await;
     // gliph keeps email off its public user object; the substrate redemption
     // carries it at the top level.
-    let email = if t.email.is_empty() { t.user.email.clone() } else { t.email.clone() };
+    let email = if t.email.is_empty() { t.user.email.trim().to_lowercase() } else { t.email.trim().to_lowercase() };
     if !valid_email(&email) {
         return bad("Your Gliph account has no email address to sign in with.");
+    }
+    // With Turnstile on, a new account is made only behind the check on the email form.
+    if app.cfg.turnstile.is_some() && !sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM accounts WHERE email=$1)").bind(&email).fetch_one(&app.db).await? {
+        return Ok(web::login_page(&app, &next, Some("No Substrate account uses this email yet. Get a sign-in link once to make one, then Sign in with Gliph works.")).into_response());
     }
     let aid = upsert_account(&app, &email).await?;
     sqlx::query("UPDATE accounts SET gliph_user_id=$2, gliph_nick=$3, name=CASE WHEN name='' THEN $3 ELSE name END WHERE id=$1")
