@@ -510,6 +510,7 @@ pub fn login_page(app: &AppInner, next: &str, err: Option<&str>) -> Html<String>
                 form method="post" action="/login" class="stack" {
                     input type="hidden" name="next" value=(next);
                     div.field { label for="email" { "Email" } input id="email" type="email" name="email" required autocomplete="email" placeholder="you@company.com"; }
+                    (turnstile(app))
                     div.row.pair {
                         button.btn.primary type="submit" { (ic("mail")) "Get sign-in link" }
                         a.btn href=(format!("/auth/gliph?next={}", urlencoding::encode(&next))) { (gliph_mark(18)) "Sign in with Gliph" }
@@ -519,6 +520,16 @@ pub fn login_page(app: &AppInner, next: &str, err: Option<&str>) -> Html<String>
             p.faint style="text-align:center;font-size:13px" { @if app.mail.sends() { "We email you a link that works once." } @else { "The link goes to the server log. It works once." } }
         }
     }).into_string())
+}
+
+/// The Turnstile widget for a form that asks for a sign-in link; nothing without Turnstile.
+fn turnstile(app: &AppInner) -> Markup {
+    html! {
+        @if let Some((site, _)) = &app.cfg.turnstile {
+            div.cf-turnstile data-sitekey=(site) data-theme="dark" data-size="flexible" style="width:100%" {}
+            script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer {}
+        }
+    }
 }
 
 /// `mailed` is false on a server without a mail service: the link is in the server log.
@@ -1735,6 +1746,7 @@ pub async fn invite_get(State(app): State<App>, headers: HeaderMap, Path(t): Pat
                         input type="hidden" name="next" value=(format!("/invites/{t}"));
                         label.sr for="em" { "Email" }
                         input id="em" type="email" name="email" required placeholder="you@example.com" style="flex:1 1 240px;width:auto";
+                        (turnstile(&app))
                         button.btn.primary type="submit" { (ic("mail")) "Get sign-in link" }
                     }
                     a href=(format!("/auth/gliph?next=/invites/{t}")) class="row" style="font-size:14px;color:#BFC8FF;text-decoration:none" { (gliph_mark(18)) "Already on Gliph? Sign in with Gliph" }

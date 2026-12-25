@@ -25,6 +25,10 @@ struct T {
 }
 
 async fn setup() -> T {
+    setup_with(None).await
+}
+
+async fn setup_with(turnstile: Option<(String, String)>) -> T {
     let _ = tracing_subscriber::fmt().with_test_writer().try_init();
     let admin_url = std::env::var("SUBSTRATE_TEST_PG").unwrap_or_else(|_| "postgres://localhost/postgres".into());
     let admin = sqlx::PgPool::connect(&admin_url).await.expect("postgres for tests");
@@ -36,7 +40,7 @@ async fn setup() -> T {
     let base = format!("http://{}", listener.local_addr().unwrap());
     std::env::set_var("SUBSTRATE_FILES", std::env::temp_dir().join(&name));
     let cfg = app::Config { public_url: base.clone(), secret: b"test-secret-test-secret-test-sec".to_vec(),
-        gliph_url: "http://127.0.0.1:9".into(), gliph_plugin_token: String::new(), dev: true };
+        gliph_url: "http://127.0.0.1:9".into(), gliph_plugin_token: String::new(), dev: true, turnstile };
     let app = build(db, cfg).await.unwrap();
     let r = router(app.clone());
     tokio::spawn(async move { axum::serve(listener, r.into_make_service()).await.unwrap() });
@@ -1469,4 +1473,25 @@ async fn gliph_guest_waits_for_the_developer() {
     let approved: bool = sqlx::query_scalar("SELECT approved FROM conversations WHERE id=$1").bind(&m.conversation_id).fetch_one(&t.app.db).await.unwrap();
     assert!(!approved);
     quiet(&mut ws).await;
+}
+
+#[tokio::test]
+async fn turnstile_guards_account_creation() {
+    let t = setup_with(Some(("site-key".into(), "secret-key".into()))).await;
+    let page = t.http.get(format!("{}/login", t.base)).send().await.unwrap().text().await.unwrap();
+    assert!(page.contains("class=\"cf-turnstile\"") && page.contains("data-sitekey=\"site-key\""), "{page}");
+    // A direct post without a token gets no sign-in link.
+    let r = t.http.post(format!("{}/login", t.base)).header("origin", &t.base).form(&[("email", "bot@example.com")]).send().await.unwrap().text().await.unwrap();
+    assert!(r.contains("Finish the check below"), "{r}");
+    let magic: i64 = sqlx::query_scalar("SELECT count(*) FROM tokens WHERE kind='magic'").fetch_one(&t.app.db).await.unwrap();
+    assert_eq!(magic, 0);
+    // The app API sends a code only to an existing account, and answers the same either way.
+    let api = format!("{}/api/v1/auth/code", t.base);
+    let r = t.http.post(&api).json(&json!({"email": "new@example.com"})).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    auth::upsert_account(&t.app, "old@example.com").await.unwrap();
+    let r = t.http.post(&api).json(&json!({"email": "old@example.com"})).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let codes: Vec<String> = sqlx::query_scalar("SELECT ref FROM tokens WHERE kind='email_code'").fetch_all(&t.app.db).await.unwrap();
+    assert_eq!(codes, vec!["old@example.com".to_string()]);
 }

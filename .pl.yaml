@@ -7,6 +7,11 @@ project: substrate
 production:
   regions: [fsn1]
   health: /healthz
+# Cloudflare Turnstile on the sign-in form: Pushleft makes the widget for the
+# custom domains and writes both keys into these secrets.
+turnstile:
+  site_key: TURNSTILE_SITE_KEY
+  secret_key: TURNSTILE_SECRET_KEY
 roles:
   web:
     kind: web
@@ -35,6 +40,8 @@ roles:
       - { name: APNS_TEAM_ID, as: env }
       # Errors and request timings for Pushleft's Errors page (server/src/main.rs).
       - { name: SENTRY_DSN, as: env }
+      - { name: TURNSTILE_SITE_KEY, as: env }
+      - { name: TURNSTILE_SECRET_KEY, as: env }
     databases: [substrate]
     resources: { cpu: 0.5, memory: 512MiB }
     route:

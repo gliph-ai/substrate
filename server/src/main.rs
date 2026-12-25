@@ -31,6 +31,11 @@ async fn run() -> anyhow::Result<()> {
         gliph_url: std::env::var("GLIPH_URL").unwrap_or_else(|_| "https://gliph.sh".into()).trim_end_matches('/').to_string(),
         gliph_plugin_token: std::env::var("GLIPH_PLUGIN_TOKEN").unwrap_or_default(),
         dev,
+        turnstile: match (std::env::var("TURNSTILE_SITE_KEY").unwrap_or_default(), std::env::var("TURNSTILE_SECRET_KEY").unwrap_or_default()) {
+            (site, secret) if site.is_empty() && secret.is_empty() => None,
+            (site, secret) if !site.is_empty() && !secret.is_empty() => Some((site, secret)),
+            _ => anyhow::bail!("set both TURNSTILE_SITE_KEY and TURNSTILE_SECRET_KEY, or neither"),
+        },
     };
     let db = sqlx::postgres::PgPoolOptions::new().max_connections(10).connect(&std::env::var("DATABASE_URL")?).await?;
     let app = build(db, cfg).await?;

@@ -34,6 +34,27 @@ pub async fn auth_code(State(app): State<App>, headers: HeaderMap, Json(r): Json
     if !app.limiter.allow(&format!("code-ip:{ip}"), 0.1, 10.0) || !app.limiter.allow(&format!("code:{email}"), 1.0 / 60.0, 3.0) {
         return Err(Fail::new(429, "Too many codes. Wait a few minutes."));
     }
+    // With Turnstile on, an account is made only on the web, behind the check: a new
+    // address gets a mail that sends it there, and no code. The answer is the same.
+    if app.cfg.turnstile.is_some() {
+        let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM accounts WHERE email=$1)").bind(&email).fetch_one(&app.db).await?;
+        if !known {
+            let url = format!("{}/login", app.cfg.public_url);
+            let msg = crate::mail::Message {
+                subject: "Create your Substrate account",
+                title: "Create your account first",
+                intro: "There is no Substrate account for this address yet. Sign in once on the website, then ask the app for a code again.",
+                button: "Open Substrate",
+                url: &url,
+                note: "Didn't ask for it? Ignore this email.",
+                code: "",
+            };
+            if let Err(e) = app.mail.send(&email, &msg).await {
+                tracing::error!(error = %e, "code mail");
+            }
+            return Ok(Json(json!({"ok": true, "expires_in": CODE_MINUTES * 60})));
+        }
+    }
     let code = format!("{:06}", rand::random::<u32>() % 1_000_000);
     sqlx::query("INSERT INTO tokens (hash, kind, ref, expires_at) VALUES ($1,'email_code',$2,$3)")
         .bind(hash(&format!("{email}:{code}"))).bind(&email).bind(now() + Duration::minutes(CODE_MINUTES)).execute(&app.db).await?;

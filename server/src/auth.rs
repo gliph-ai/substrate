@@ -141,6 +141,26 @@ pub struct LoginForm {
     email: String,
     #[serde(default)]
     next: String,
+    #[serde(default, rename = "cf-turnstile-response")]
+    turnstile: String,
+}
+
+/// Cloudflare's answer for a Turnstile token; true without Turnstile configured.
+/// A missing token fails without asking Cloudflare.
+pub async fn human(app: &AppInner, token: &str, ip: &str) -> bool {
+    let Some((_, secret)) = &app.cfg.turnstile else { return true };
+    if token.is_empty() {
+        return false;
+    }
+    #[derive(Deserialize)]
+    struct Verdict { success: bool }
+    let r = reqwest::Client::new().post("https://challenges.cloudflare.com/turnstile/v0/siteverify")
+        .form(&[("secret", secret.as_str()), ("response", token), ("remoteip", ip)])
+        .timeout(std::time::Duration::from_secs(10)).send().await;
+    match r {
+        Ok(r) => r.json::<Verdict>().await.is_ok_and(|v| v.success),
+        Err(e) => { tracing::error!(error = %e, "turnstile siteverify"); false }
+    }
 }
 
 pub async fn login_post(State(app): State<App>, headers: HeaderMap, Form(f): Form<LoginForm>) -> Result<Response, Fail> {
@@ -154,6 +174,9 @@ pub async fn login_post(State(app): State<App>, headers: HeaderMap, Form(f): For
     let ip = crate::client_ip(&headers);
     if !app.limiter.allow(&format!("login-ip:{ip}"), 0.1, 10.0) || !app.limiter.allow(&format!("login:{email}"), 1.0 / 60.0, 3.0) {
         return Ok(web::login_page(&app, &f.next, Some("Too many sign-in links. Wait a few minutes.")).into_response());
+    }
+    if !human(&app, &f.turnstile, &ip).await {
+        return Ok(web::login_page(&app, &f.next, Some("Finish the check below, then try again.")).into_response());
     }
     let t = token();
     sqlx::query("INSERT INTO tokens (hash, kind, ref, extra, expires_at) VALUES ($1,'magic',$2,$3,$4)")

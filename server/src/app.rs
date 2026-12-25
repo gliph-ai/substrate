@@ -24,6 +24,10 @@ pub struct Config {
     pub gliph_plugin_token: String,
     /// Allows an empty secret, and logs each sign-in link even when mail is set up.
     pub dev: bool,
+    /// Cloudflare Turnstile (site key, secret key). Set, it guards account creation:
+    /// the web sign-in link needs a passed check, and a code from the app API goes
+    /// only to an existing account. Unset (dev, tests, self-hosting) there is no check.
+    pub turnstile: Option<(String, String)>,
 }
 
 impl Config {
